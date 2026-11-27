@@ -1,0 +1,9 @@
+
+#pragma once
+#include "Cpu6502.hpp"
+namespace vgdnes
+{
+
+bool RunCpuTests(Cpu6502& cpu);
+
+}

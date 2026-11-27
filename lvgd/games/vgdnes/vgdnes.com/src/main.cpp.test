@@ -1,0 +1,109 @@
+#include "Cpu6502.hpp"
+#include "UnitTest.hpp"
+#include <stdio.h>
+#include <time.h>
+#include <stdint.h>
+#include <string.h>
+
+static const uint32_t NesFrameCycles = 29780u;
+static const uint32_t NesFrameRateMilli = 60099u;
+static const uint32_t ReportEveryFrames = 60u;
+static const uint32_t TotalFrames = 512u;
+
+static void BuildWorkload(Cpu6502& cpu)
+{
+    static const uint8_t program[] =
+    {
+        0x78,0xD8,0xA0,0x00,0xA2,0x00,0x8A,0x18,0x69,0x17,
+        0x49,0x5A,0x29,0x7F,0x09,0x11,0xE8,0xE0,0x00,0xD0,
+        0xF1,0xC8,0xC0,0x10,0xD0,0xEA,0xA0,0x00,0x4C,0x05,0x80
+    };
+
+    cpu.ClearMemory(0);
+    cpu.Load(0x8000, program, sizeof(program));
+    cpu.SetVector(0xFFFC, 0x8000);
+    cpu.Reset();
+}
+
+int main(int argc, char* argv[])
+{
+    bool runTests = false;
+    bool testOnly = false;
+
+    for(int i = 1; i < argc; ++i)
+    {
+        if(strcmp(argv[i], "--test") == 0)
+        {
+            runTests = true;
+        }
+        else if(strcmp(argv[i], "--test-only") == 0)
+        {
+            runTests = true;
+            testOnly = true;
+        }
+        else
+        {
+            printf("Unknown argument: %s\n", argv[i]);
+            printf("Usage: %s [--test | --test-only]\n", argv[0]);
+            return 1;
+        }
+    }
+
+    Cpu6502 cpu;
+
+    if(runTests)
+    {
+        if(!RunCpuTests(cpu))
+        {
+            printf("\nCPU correctness tests failed.\n");
+            return 1;
+        }
+
+        if(testOnly)
+        {
+            return 0;
+        }
+
+        printf("\nAll CPU tests passed. Starting benchmark.\n\n");
+    }
+
+    BuildWorkload(cpu);
+
+    printf("6502 CPU benchmark - register-only workload\n");
+    printf("Workload: A, X, Y registers; no data RAM accesses\n");
+    printf("Target: 29,780.5 CPU cycles per frame\n");
+    printf("Reference frame rate: 60.099 FPS\n");
+    printf("Running exactly %lu frames.\n\n", (unsigned long)TotalFrames);
+    printf("   Frames       FPS    Speed\n");
+
+    clock_t reportStart = clock();
+    uint32_t reportFrame = 0;
+
+    for(uint32_t frame = 1; frame <= TotalFrames; ++frame)
+    {
+        uint32_t frameCycles = NesFrameCycles + ((frame & 1u) ? 1u : 0u);
+        cpu.Run(frameCycles);
+
+        if((frame % ReportEveryFrames) == 0 || frame == TotalFrames)
+        {
+            clock_t now = clock();
+            clock_t elapsedTicks = now - reportStart;
+
+            if(elapsedTicks > 0)
+            {
+                double elapsedSeconds = (double)elapsedTicks / (double)CLOCKS_PER_SEC;
+                double measuredFps = (double)(frame - reportFrame) / elapsedSeconds;
+                double speedPercent = measuredFps * 100000.0 / (double)NesFrameRateMilli;
+
+                printf("%10lu  %8.2f  %7.1f%%\n", (unsigned long)frame, measuredFps, speedPercent);
+                fflush(stdout);
+            }
+
+            reportStart = now;
+            reportFrame = frame;
+        }
+    }
+
+    printf("\nBenchmark completed: %lu frames.\n", (unsigned long)TotalFrames);
+    return 0;
+}

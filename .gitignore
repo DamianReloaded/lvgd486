@@ -38,6 +38,11 @@
 *.out
 *.app
 
+# Roms
+*.nes
+*.smc
+*.sfc
+
 # Build directories
 build/
 Build/
