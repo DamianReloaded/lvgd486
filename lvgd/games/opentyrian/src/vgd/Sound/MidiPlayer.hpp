@@ -1,10 +1,10 @@
+
 #ifndef VGD_MIDI_PLAYER_HPP
 #define VGD_MIDI_PLAYER_HPP
 
 #include "MidiSong.hpp"
 #include "Midi.hpp"
 #include <pthread.h>
-#include <signal.h>
 
 namespace vgd
 {
@@ -21,7 +21,8 @@ namespace vgd
         bool HasError() const;
         double GetStartTime() const;
         double GetSongDuration() const;
-        const MidiSong* GetSong() const { return Song; }
+        const MidiSong* GetSong() const;
+        IMidi* GetMidi() { return Output; }
 
     private:
         IMidi* Output;
@@ -29,13 +30,21 @@ namespace vgd
         pthread_t Thread;
         bool Initialized;
         bool ThreadStarted;
-        volatile sig_atomic_t StopRequested;
-        volatile sig_atomic_t Error;
+        bool ThreadFinished;
+        bool StopRequested;
+        bool Error;
         double StartTime;
+        mutable pthread_mutex_t Mutex;
+        bool MutexInitialized;
+
         static void* ThreadEntry(void* p);
         void Run();
         bool WaitUntil(double deadline);
+        bool IsStopRequested() const;
+        void SetError();
+        void ReapFinishedThread();
         static double ClockSeconds();
+
         MidiPlayer(const MidiPlayer&);
         MidiPlayer& operator=(const MidiPlayer&);
     };

@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "../Util/Vector.hpp"
+#include "InstrumentGenerator.hpp"
 
 namespace vgd
 {
@@ -19,16 +20,8 @@ public:
         LoopCycles = 8
     };
 
-    enum Waveform
-    {
-        WaveSine,
-        WaveTriangle,
-        WaveSaw,
-        WaveSquare,
-        WavePulse,
-        WaveNoise,
-        WavePlucked
-    };
+    typedef InstrumentGenerator::Waveform Waveform;
+    typedef InstrumentGenerator::Instrument Instrument;
 
     struct Settings
     {
@@ -42,19 +35,6 @@ public:
         int NoiseLevel;
 
         Settings();
-    };
-
-    struct Instrument
-    {
-        Waveform Type;
-        float Harmonics[16];
-        float Attack;
-        float Decay;
-        float Sustain;
-        float Release;
-        float Brightness;
-        float Noise;
-        float Detune;
     };
 
     struct Sample
@@ -85,15 +65,7 @@ public:
 
 private:
     Settings m_Settings;
-    Instrument m_Instruments[InstrumentCount];
-
-    void InitializeInstruments();
-    void InitializeInstrument(int program, Instrument& instrument);
-
-    float GenerateWaveform(const Instrument& instrument, float phase, float frequency, float time, int note, int velocity) const;
-    float GenerateHarmonics(const Instrument& instrument, float phase, float frequency, float time, int note, int velocity) const;
-    float GenerateNoise(unsigned int& seed) const;
-    float GenerateEnvelope(const Instrument& instrument, float time, float duration, int attackMs, int decayMs, int releaseMs) const;
+    InstrumentGenerator m_InstrumentGenerator;
 
     bool GenerateInternal(int program, int note, int velocity, Sample& sample, bool loop) const;
 

@@ -4,11 +4,10 @@
 #include "opentyr.h"
 
 #ifdef __cplusplus
-namespace vgd { class AudioMixer; }
+namespace vgd { class AudioMixer; class MidiPlayer; }
 extern "C" {
 void loudness_set_audio(vgd::AudioMixer* mixer, int sampleRate);
-#else
-void loudness_set_audio(void* mixer, int sampleRate);
+void loudness_set_midi_player(vgd::MidiPlayer* player);
 #endif
 
 extern int audioSampleRate;

@@ -56,6 +56,10 @@
 #include "vgd/Input/Joystick.hpp"
 #include "vgd/Sound/Sound.hpp"
 #include "vgd/Sound/AudioMixer.hpp"
+#include "vgd/Sound/Midi.hpp"
+#include "vgd/Sound/MidiPcm.hpp"
+#include "vgd/Sound/MidiPlayer.hpp"
+#include "vgd/Util/UniquePtr.hpp"
 
 #include <assert.h>
 #include <stdio.h>
@@ -752,6 +756,8 @@ int main(int argc, char *argv[])
     vgd::Joystick Joystick;
     vgd::Sound SoundOutput;
     vgd::AudioMixer Mixer;
+	vgd::UniquePtr<vgd::IMidi> MidiOutput;
+	vgd::MidiPlayer MidiPlayer;
 
     bool displayInitialized = false;
     bool keyboardInitialized = false;
@@ -759,9 +765,23 @@ int main(int argc, char *argv[])
     bool joystickInitialized = false;
     bool soundInitialized = false;
     bool gameAudioInitialized = false;
+	bool midiInitialized = false;
 
     auto Shutdown = [&]()
     {
+		if (midiInitialized)
+		{
+			MidiPlayer.Stop();
+			MidiPlayer.Shutdown();
+			midiInitialized = false;
+		}
+
+		if (MidiOutput.Get())
+		{
+			MidiOutput->Shutdown();
+			MidiOutput.Reset();
+		}
+
         if (soundInitialized)
         {
             SoundOutput.Shutdown();
@@ -1011,6 +1031,48 @@ int main(int argc, char *argv[])
     {
         logInfo("Audio is disabled.");
     }
+
+	// ---------------------------------------------------------------------
+	// MIDI
+	// ---------------------------------------------------------------------
+
+	if (!audio_disabled)
+	{
+		MidiOutput = vgd::UniquePtr<vgd::Midi>().MakeNewInstance();
+
+		if (!MidiOutput->Initialize("/dev/sound/sequencer"))
+		{
+			logWarn("Hardware MIDI unavailable. Trying software MIDI.");
+
+			MidiOutput = vgd::UniquePtr<vgd::MidiPcm>().MakeNewInstance();
+
+			if (!MidiOutput->Initialize(0))
+			{
+				logWarn("Unable to initialize MIDI output.");
+				MidiOutput.Reset();
+			}
+			else
+			{
+				MidiOutput->SetMixer(&Mixer);
+			}
+		}
+
+		if (MidiOutput.Get())
+		{
+			if (MidiPlayer.Initialize(MidiOutput.Get()))
+			{
+				midiInitialized = true;
+				loudness_set_midi_player(&MidiPlayer);
+				logInfo("MIDI initialized.");
+			}
+			else
+			{
+				logWarn("Unable to initialize MIDI player.");
+				MidiOutput->Shutdown();
+				MidiOutput.Reset();
+			}
+		}
+	}
 
     if (recordDemo)
     {

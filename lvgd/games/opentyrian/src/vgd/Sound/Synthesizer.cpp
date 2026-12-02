@@ -1,13 +1,47 @@
 #include "Synthesizer.hpp"
 
 #include <math.h>
-#include <string.h>
 
 namespace vgd
 {
 
 static const float Pi = 3.14159265358979323846f;
 static const float TwoPi = 6.28318530717958647692f;
+
+static float GenerateOperatorWaveform(InstrumentGenerator::Waveform type, float phase)
+{
+    switch (type)
+    {
+        case InstrumentGenerator::WaveTriangle:
+            return asinf(sinf(phase)) * (2.0f / Pi);
+
+        case InstrumentGenerator::WaveSaw:
+        {
+            float value = 0.0f;
+
+            for (int i = 1; i <= 16; ++i)
+                value -= sinf(phase * (float)i) / (float)i;
+
+            return value * 0.6366f;
+        }
+
+        case InstrumentGenerator::WaveSquare:
+            return sinf(phase) >= 0.0f ? 1.0f : -1.0f;
+
+        case InstrumentGenerator::WavePulse:
+            return fmodf(phase, TwoPi) < TwoPi * 0.25f ? 1.0f : -1.0f;
+
+        case InstrumentGenerator::WavePlucked:
+            return sinf(phase) * 0.7f +
+                   sinf(phase * 2.0f) * 0.2f +
+                   sinf(phase * 3.0f) * 0.1f;
+
+        case InstrumentGenerator::WaveNoise:
+        case InstrumentGenerator::WaveSine:
+        default:
+            return sinf(phase);
+    }
+}
 
 Synthesizer::Settings::Settings()
 {
@@ -42,7 +76,6 @@ int Synthesizer::Sample::GetFrameCount() const
 
 Synthesizer::Synthesizer()
 {
-    InitializeInstruments();
 }
 
 void Synthesizer::SetSettings(const Settings& settings)
@@ -80,19 +113,12 @@ const Synthesizer::Settings& Synthesizer::GetSettings() const
 
 bool Synthesizer::SetInstrument(int program, const Instrument& instrument)
 {
-    if (program < 0 || program >= InstrumentCount)
-        return false;
-
-    m_Instruments[program] = instrument;
-    return true;
+    return m_InstrumentGenerator.SetInstrument(program, instrument);
 }
 
 const Synthesizer::Instrument* Synthesizer::GetInstrument(int program) const
 {
-    if (program < 0 || program >= InstrumentCount)
-        return 0;
-
-    return &m_Instruments[program];
+    return m_InstrumentGenerator.GetInstrument(program);
 }
 
 float Synthesizer::NoteToFrequency(int note)
@@ -109,279 +135,6 @@ float Synthesizer::Clamp(float value, float minimum, float maximum)
         return maximum;
 
     return value;
-}
-
-void Synthesizer::InitializeInstruments()
-{
-    for (int i = 0; i < InstrumentCount; ++i)
-        InitializeInstrument(i, m_Instruments[i]);
-}
-
-void Synthesizer::InitializeInstrument(int program, Instrument& instrument)
-{
-    memset(&instrument, 0, sizeof(instrument));
-
-    instrument.Type = WaveSine;
-    instrument.Attack = 0.02f;
-    instrument.Decay = 0.2f;
-    instrument.Sustain = 0.7f;
-    instrument.Release = 0.25f;
-    instrument.Brightness = 1.0f;
-
-    const int family = program / 8;
-
-    switch (family)
-    {
-        case 0:
-            instrument.Type = WavePlucked;
-            instrument.Attack = 0.002f;
-            instrument.Decay = 0.35f;
-            instrument.Sustain = 0.45f;
-            instrument.Release = 0.25f;
-            instrument.Brightness = 1.3f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.55f;
-            instrument.Harmonics[2] = 0.30f;
-            instrument.Harmonics[3] = 0.18f;
-            instrument.Harmonics[4] = 0.08f;
-            instrument.Noise = 0.015f;
-            break;
-
-        case 1:
-            instrument.Type = WaveSine;
-            instrument.Attack = 0.005f;
-            instrument.Decay = 0.4f;
-            instrument.Sustain = 0.35f;
-            instrument.Release = 0.3f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.35f;
-            instrument.Harmonics[2] = 0.12f;
-            instrument.Harmonics[3] = 0.05f;
-            break;
-
-        case 2:
-            instrument.Type = WaveTriangle;
-            instrument.Attack = 0.01f;
-            instrument.Decay = 0.3f;
-            instrument.Sustain = 0.75f;
-            instrument.Release = 0.3f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[2] = 0.25f;
-            instrument.Harmonics[4] = 0.10f;
-            break;
-
-        case 3:
-            instrument.Type = WaveSquare;
-            instrument.Attack = 0.005f;
-            instrument.Decay = 0.1f;
-            instrument.Sustain = 0.9f;
-            instrument.Release = 0.15f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.5f;
-            instrument.Harmonics[2] = 0.33f;
-            instrument.Harmonics[3] = 0.25f;
-            instrument.Harmonics[4] = 0.2f;
-            break;
-
-        case 4:
-            instrument.Type = WaveSaw;
-            instrument.Attack = 0.04f;
-            instrument.Decay = 0.3f;
-            instrument.Sustain = 0.8f;
-            instrument.Release = 0.35f;
-            instrument.Brightness = 1.2f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.5f;
-            instrument.Harmonics[2] = 0.33f;
-            instrument.Harmonics[3] = 0.25f;
-            instrument.Harmonics[4] = 0.2f;
-            instrument.Harmonics[5] = 0.16f;
-            break;
-
-        case 5:
-            instrument.Type = WaveSaw;
-            instrument.Attack = 0.03f;
-            instrument.Decay = 0.2f;
-            instrument.Sustain = 0.85f;
-            instrument.Release = 0.25f;
-            instrument.Brightness = 1.4f;
-            instrument.Detune = 0.003f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.7f;
-            instrument.Harmonics[2] = 0.45f;
-            instrument.Harmonics[3] = 0.3f;
-            instrument.Harmonics[4] = 0.2f;
-            instrument.Harmonics[5] = 0.12f;
-            break;
-
-        case 6:
-            instrument.Type = WaveSquare;
-            instrument.Attack = 0.015f;
-            instrument.Decay = 0.15f;
-            instrument.Sustain = 0.8f;
-            instrument.Release = 0.2f;
-            instrument.Brightness = 1.3f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.8f;
-            instrument.Harmonics[2] = 0.5f;
-            instrument.Harmonics[3] = 0.3f;
-            instrument.Noise = 0.02f;
-            break;
-
-        case 7:
-            instrument.Type = WaveTriangle;
-            instrument.Attack = 0.01f;
-            instrument.Decay = 0.25f;
-            instrument.Sustain = 0.65f;
-            instrument.Release = 0.25f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.2f;
-            instrument.Harmonics[2] = 0.1f;
-            break;
-
-        default:
-            instrument.Type = WaveSine;
-            instrument.Attack = 0.02f;
-            instrument.Decay = 0.2f;
-            instrument.Sustain = 0.7f;
-            instrument.Release = 0.25f;
-            instrument.Harmonics[0] = 1.0f;
-            instrument.Harmonics[1] = 0.3f;
-            instrument.Harmonics[2] = 0.15f;
-            break;
-    }
-
-    float variation = 1.0f + ((program % 8) - 3.5f) * 0.035f;
-
-    for (int i = 0; i < 16; ++i)
-    {
-        instrument.Harmonics[i] *= variation;
-        variation *= 0.96f;
-    }
-}
-
-float Synthesizer::GenerateNoise(unsigned int& seed) const
-{
-    seed = seed * 1664525u + 1013904223u;
-    return ((float)((seed >> 8) & 0xFFFF) / 32767.5f) - 1.0f;
-}
-
-float Synthesizer::GenerateHarmonics(const Instrument& instrument, float phase, float frequency, float time, int note, int velocity) const
-{
-    float result = 0.0f;
-    float total = 0.0f;
-
-    const float brightness =
-        instrument.Brightness * ((float)m_Settings.Brightness / 100.0f);
-
-    for (int i = 0; i < 16; ++i)
-    {
-        const float harmonic = (float)(i + 1);
-        const float weight = instrument.Harmonics[i];
-
-        if (weight <= 0.0f)
-            continue;
-
-        const float rolloff =
-            1.0f / powf(harmonic, 0.5f + (2.0f - brightness) * 0.7f);
-
-        float amplitude = weight * rolloff;
-
-        if (instrument.Type == WavePlucked)
-            amplitude *= expf(-time * harmonic * 0.8f);
-
-        const float detune = instrument.Detune * harmonic;
-        const float harmonicPhase = phase * harmonic * (1.0f + detune);
-
-        result += sinf(harmonicPhase) * amplitude;
-        total += amplitude;
-    }
-
-    return total > 0.0f ? result / total : 0.0f;
-}
-
-float Synthesizer::GenerateWaveform(const Instrument& instrument, float phase, float frequency, float time, int note, int velocity) const
-{
-    float value = 0.0f;
-
-    switch (instrument.Type)
-    {
-        case WaveSine:
-            value = sinf(phase);
-            break;
-
-        case WaveTriangle:
-            value = asinf(sinf(phase)) * (2.0f / Pi);
-            break;
-
-        case WaveSaw:
-            value = 0.0f;
-            for (int i = 1; i <= 12; ++i)
-                value -= sinf(phase * i) / (float)i;
-            value *= 0.6366f;
-            break;
-
-        case WaveSquare:
-            value = sinf(phase) >= 0.0f ? 1.0f : -1.0f;
-            break;
-
-        case WavePulse:
-            value = fmodf(phase, TwoPi) < TwoPi * 0.25f ? 1.0f : -1.0f;
-            break;
-
-        case WaveNoise:
-            value = 0.0f;
-            break;
-
-        case WavePlucked:
-            value = GenerateHarmonics(instrument, phase, frequency, time, note, velocity);
-            break;
-    }
-
-    if (instrument.Type != WavePlucked)
-    {
-        const float harmonics =
-            GenerateHarmonics(instrument, phase, frequency, time, note, velocity);
-
-        value = (value * 0.35f) + (harmonics * 0.65f);
-    }
-
-    return value;
-}
-
-float Synthesizer::GenerateEnvelope(const Instrument& instrument, float time, float duration, int attackMs, int decayMs, int releaseMs) const
-{
-    float attack = instrument.Attack;
-    float decay = instrument.Decay;
-    const float sustain = Clamp(instrument.Sustain, 0.0f, 1.0f);
-    float release = instrument.Release;
-
-    if (attackMs >= 0)
-        attack = (float)attackMs / 1000.0f;
-
-    if (decayMs >= 0)
-        decay = (float)decayMs / 1000.0f;
-
-    if (releaseMs >= 0)
-        release = (float)releaseMs / 1000.0f;
-
-    if (attack > 0.0f && time < attack)
-        return time / attack;
-
-    time -= attack;
-
-    if (decay > 0.0f && time < decay)
-        return 1.0f - ((1.0f - sustain) * (time / decay));
-
-    const float releaseStart = duration - release;
-
-    if (release > 0.0f && time + attack >= releaseStart)
-    {
-        const float releaseTime = time + attack - releaseStart;
-        return sustain * Clamp(1.0f - (releaseTime / release), 0.0f, 1.0f);
-    }
-
-    return sustain;
 }
 
 bool Synthesizer::Generate(int program, int note, int velocity, Sample& sample) const
@@ -403,7 +156,12 @@ bool Synthesizer::GenerateInternal(int program, int note, int velocity, Sample& 
         velocity < 1 || velocity > 127)
         return false;
 
-    const Instrument& instrument = m_Instruments[program];
+    const Instrument* instrumentPointer = m_InstrumentGenerator.GetInstrument(program);
+
+    if (!instrumentPointer)
+        return false;
+
+    const Instrument& instrument = *instrumentPointer;
     const int sampleRate = m_Settings.SampleRate;
     const int frameCount = loop
         ? LoopFrameCount
@@ -420,44 +178,222 @@ bool Synthesizer::GenerateInternal(int program, int note, int velocity, Sample& 
     const float velocityGain = (float)velocity / 127.0f;
     const float masterGain = loop ? 1.0f : (float)m_Settings.MasterGain / 100.0f;
     const float duration = (float)m_Settings.DurationMs / 1000.0f;
+    const float brightness =
+        Clamp((float)m_Settings.Brightness / 100.0f, 0.0f, 2.0f);
+
+    static const float ModulatorRatios[8] =
+    {
+        1.0f, 2.0f, 3.0f, 0.5f, 1.5f, 2.5f, 4.0f, 1.41421356f
+    };
+
+    const int family = program / 8;
+    const int variation = program % 8;
+
+    float modulatorRatio = ModulatorRatios[variation];
+
+    switch (family)
+    {
+        case 0:
+            modulatorRatio *= 2.0f;
+            break;
+
+        case 1:
+            modulatorRatio *= 1.0f;
+            break;
+
+        case 2:
+            modulatorRatio *= 3.0f;
+            break;
+
+        case 3:
+            modulatorRatio *= 1.5f;
+            break;
+
+        case 4:
+            modulatorRatio *= 1.0f;
+            break;
+
+        case 5:
+            modulatorRatio *= 2.0f;
+            break;
+
+        case 6:
+            modulatorRatio *= 0.5f;
+            break;
+
+        default:
+            modulatorRatio *= 1.0f;
+            break;
+    }
+
+    modulatorRatio = Clamp(modulatorRatio, 0.25f, 12.0f);
+
+    float harmonicEnergy = 0.0f;
+
+    for (int i = 1; i < 16; ++i)
+    {
+        if (instrument.Harmonics[i] > 0.0f)
+            harmonicEnergy += instrument.Harmonics[i] / (float)(i + 1);
+    }
+
+    const float modulationDepth =
+        Clamp(0.9f + harmonicEnergy * 2.0f, 0.5f, 4.0f) *
+        Clamp(instrument.Brightness, 0.2f, 2.5f) *
+        (0.55f + brightness * 0.45f);
+
+    const float feedbackAmount =
+        0.08f + (float)variation * 0.025f;
+
+    const float vibratoDepth =
+        0.0010f + (float)(variation % 4) * 0.00035f;
+
+    const float vibratoRate =
+        4.5f + (float)(variation % 5) * 0.35f;
+
+    const float tremoloDepth =
+        0.015f + (float)(variation % 4) * 0.008f;
+
+    Instrument modulatorInstrument = instrument;
+
+    if (instrument.Type == InstrumentGenerator::WavePlucked || family == 0 || family == 3)
+    {
+        modulatorInstrument.Attack *= 0.45f;
+        modulatorInstrument.Decay *= 0.55f;
+        modulatorInstrument.Sustain *= 0.25f;
+        modulatorInstrument.Release *= 0.65f;
+    }
+    else if (family == 1 || family == 2 || family == 7)
+    {
+        modulatorInstrument.Attack *= 0.75f;
+        modulatorInstrument.Decay *= 0.85f;
+        modulatorInstrument.Sustain *= 0.65f;
+    }
+    else
+    {
+        modulatorInstrument.Attack *= 0.65f;
+        modulatorInstrument.Decay *= 0.7f;
+        modulatorInstrument.Sustain *= 0.45f;
+    }
+
+    modulatorInstrument.Sustain =
+        Clamp(modulatorInstrument.Sustain, 0.0f, 1.0f);
+
+    Waveform modulatorWaveform = InstrumentGenerator::WaveSine;
+
+    if (family == 2 || family == 7)
+        modulatorWaveform = InstrumentGenerator::WaveTriangle;
+    else if (family == 3 || family == 6)
+        modulatorWaveform = InstrumentGenerator::WaveSquare;
+    else if (family == 4 || family == 5)
+        modulatorWaveform = InstrumentGenerator::WaveSaw;
 
     unsigned int seed =
         0x12345678u ^ ((unsigned int)program << 16) ^ ((unsigned int)note << 8);
+
+    float feedbackState = 0.0f;
 
     for (int i = 0; i < frameCount; ++i)
     {
         float time;
         float phase;
+        float progress;
 
         if (loop)
         {
+            progress = (float)i / (float)frameCount;
             time = 0.0f;
-            phase = TwoPi * LoopCycles * (float)i / (float)frameCount;
+            phase = TwoPi * LoopCycles * progress;
         }
         else
         {
             time = (float)i / (float)sampleRate;
+            progress = time / duration;
             phase = TwoPi * frequency * time;
         }
 
-        float value = GenerateWaveform(
-            instrument, phase, frequency, time, note, velocity);
+        float vibrato;
+
+        if (loop)
+            vibrato = sinf(TwoPi * 2.0f * progress) * vibratoDepth;
+        else
+            vibrato = sinf(TwoPi * vibratoRate * time) * vibratoDepth;
+
+        const float carrierPhase = phase + vibrato;
+
+        const float modulatorPhase =
+            carrierPhase * modulatorRatio +
+            feedbackState * feedbackAmount;
+
+        float modulator = GenerateOperatorWaveform(
+            modulatorWaveform, modulatorPhase);
+
+        const float modulatorEnvelope = loop
+            ? 1.0f
+            : m_InstrumentGenerator.GenerateEnvelope(
+                modulatorInstrument, time, duration, -1, -1, -1);
+
+        feedbackState = feedbackState * 0.35f + modulator * 0.65f;
+
+        const float velocityModulation =
+            0.65f + velocityGain * 0.35f;
+
+        float modulationIndex =
+            modulationDepth * modulatorEnvelope * velocityModulation;
+
+        if (instrument.Type == InstrumentGenerator::WavePlucked)
+            modulationIndex *= expf(-time * 2.5f);
+
+        const float modulatedCarrierPhase =
+            carrierPhase + modulator * modulationIndex;
+
+        float value = m_InstrumentGenerator.GenerateWaveform(
+            instrument,
+            modulatedCarrierPhase,
+            frequency,
+            time,
+            note,
+            velocity,
+            sampleRate,
+            m_Settings.Brightness);
 
         if (!loop)
         {
             const float noise =
-                GenerateNoise(seed) * instrument.Noise *
+                m_InstrumentGenerator.GenerateNoise(seed) * instrument.Noise *
                 ((float)m_Settings.NoiseLevel / 100.0f);
 
             value += noise;
 
-            const float envelope = GenerateEnvelope(
+            const float carrierEnvelope = m_InstrumentGenerator.GenerateEnvelope(
                 instrument, time, duration,
                 m_Settings.AttackMs,
                 m_Settings.DecayMs,
                 m_Settings.ReleaseMs);
 
-            value *= envelope * velocityGain * masterGain;
+            const float tremoloPhase = TwoPi * 4.8f * time;
+
+            const float carrierTremolo =
+                1.0f - tremoloDepth * (0.5f + 0.5f * sinf(tremoloPhase));
+
+            const float modulatorTremolo =
+                1.0f - tremoloDepth * 1.5f *
+                (0.5f + 0.5f * sinf(tremoloPhase + 0.7f));
+
+            value *= carrierEnvelope * carrierTremolo;
+            value *= velocityGain * masterGain;
+
+            // Retained from the original implementation.
+            // This affects the next iteration's modulation only if moved
+            // before GenerateWaveform; it does not alter the current sample.
+            modulationIndex *= modulatorTremolo;
+        }
+        else
+        {
+            const float loopTremolo =
+                1.0f - tremoloDepth *
+                (0.5f + 0.5f * sinf(TwoPi * 2.0f * progress));
+
+            value *= loopTremolo;
         }
 
         value = Clamp(value, -1.0f, 1.0f);
@@ -512,7 +448,6 @@ bool Synthesizer::GenerateDrum(int note, int velocity, Sample& sample) const
             break;
     }
 
-    // The remaining General MIDI notes are grouped by their physical sound.
     if (note == 37 || note == 39 || note == 56 || note == 60 || note == 61 ||
         note == 62 || note == 63 || note == 64 || note == 65 || note == 66 ||
         note == 67 || note == 68 || note == 69 || note == 70 || note == 71 ||
@@ -535,7 +470,7 @@ bool Synthesizer::GenerateDrum(int note, int velocity, Sample& sample) const
             duration = 0.48f;
             baseFrequency = note == 38 ? 185.0f : 205.0f;
             toneAmount = 0.55f;
-            noiseAmount = 0.45f; // Was 0.9f
+            noiseAmount = 0.45f;
             decay = 10.0f;
             break;
 
@@ -676,8 +611,7 @@ bool Synthesizer::GenerateDrum(int note, int velocity, Sample& sample) const
     for (int i = 0; i < frameCount; ++i)
     {
         const float time = (float)i / (float)sampleRate;
-        const float progress = time / duration;
-        const float noise = GenerateNoise(seed);
+        const float noise = m_InstrumentGenerator.GenerateNoise(seed);
 
         const float noiseCutoff =
             type == DrumHat || type == DrumCymbal ? 0.12f : 0.035f;
@@ -716,7 +650,7 @@ bool Synthesizer::GenerateDrum(int note, int velocity, Sample& sample) const
                 phase2 += TwoPi * (pitch * 1.61f) / (float)sampleRate;
 
                 tone = sinf(phase1) * 0.72f +
-                    sinf(phase2) * 0.28f;
+                       sinf(phase2) * 0.28f;
 
                 transient = highNoise * expf(-time * 12.0f);
                 envelope = expf(-time * decay);
@@ -749,14 +683,10 @@ bool Synthesizer::GenerateDrum(int note, int velocity, Sample& sample) const
                     const float frequency = metallicFrequencies[p];
                     const float weight = 1.0f / (float)(p + 1);
 
-                    if (type == DrumHat && frequency > 0.46f * sampleRate)
+                    if (frequency > 0.46f * sampleRate)
                         continue;
 
-                    if (type == DrumCymbal && frequency > 0.46f * sampleRate)
-                        continue;
-
-                    metallic += sinf(
-                        TwoPi * frequency * time) * weight;
+                    metallic += sinf(TwoPi * frequency * time) * weight;
                 }
 
                 tone = metallic * 0.22f;
