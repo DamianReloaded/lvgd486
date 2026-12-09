@@ -1,0 +1,590 @@
+<h1>SPC-to-MIDI Conversion Reference</h1>
+<p><strong>Project:</strong> Zelda: A Link to the Past — LVGD 486</p>
+
+<h2>1. Load SPC Sound Banks</h2>
+<p>Three banks: Intro (asset 0), Indoor (asset 1), Ending (asset 2).</p>
+<pre>[uint16 length][uint16 target address][payload bytes] ... [uint16 zero length]</pre>
+<ul>
+<li>All values are little-endian.</li>
+<li>Load records into a 64 KiB SPC RAM image.</li>
+<li>Track loaded addresses and preserve cross-region references.</li>
+<li>The intro bank contains the primary song pointer table at $D000.</li>
+<li>Song ID N selects $D000 + (N - 1) * 2.</li>
+<li>The first pointer determines the table size: (firstPointer - 0xD000) / 2.</li>
+<li>Special commands $F0-$F3 are not song IDs.</li>
+<li>Asset 0 contains the primary pointer table. Assets 1 and 2 are continuation or alternate data banks; their $D000 regions are not independent primary song tables.</li>
+<li>Asset data pointers refer into the original loaded container buffer. Keep that buffer allocated while using the pointers.</li>
+<li>Bank records can reference addresses outside the record currently being parsed. Do not assume that a song or pattern is contained in one record.</li>
+</ul>
+
+<h2>2. Sequence Structure</h2>
+<pre>
+Song
+ └── Phrase sequence
+      ├── Channel 0 pattern pointer
+      ├── Channel 1 pattern pointer
+      └── ... Channel 7 pattern pointer
+</pre>
+<ul>
+<li>Each phrase contains eight channel pointers.</li>
+<li>Channels have independent pattern streams.</li>
+<li>Streams may overlap or share suffixes. Never truncate one at another channel's starting address.</li>
+<li>EF subroutine calls must be expanded every time they execute, at the current playback tick.</li>
+<li>Follow phrase terminators and loop controls to determine song progression.</li>
+<li>Phrase duration is the maximum ending tick among its active channels, not the duration of channel 0.</li>
+<li>Empty channel pointers must be skipped.</li>
+<li>Pattern pointers can refer to data in other loaded RAM regions, including $2880 and $2B00.</li>
+<li>Recursive EF calls should have a depth or execution limit to prevent malformed data from causing infinite recursion.</li>
+</ul>
+
+<h2>3. Pattern Commands</h2>
+<table>
+<tr><th>Byte</th><th>Meaning</th></tr>
+<tr><td>00</td><td>End pattern / loop handling</td></tr>
+<tr><td>01-7F</td><td>Set note duration</td></tr>
+<tr><td>80-C7</td><td>Play note</td></tr>
+<tr><td>C8-C9</td><td>No-note commands; consume duration</td></tr>
+<tr><td>CA-FF</td><td>Instrument commands when interpreted by PlayNote()</td></tr>
+<tr><td>E0-FA</td><td>Effects when interpreted as commands by the pattern parser</td></tr>
+</table>
+
+<p>When a duration byte is encountered:</p>
+<ol>
+<li>Set note duration.</li>
+<li>Read the next byte.</li>
+<li>If it is below $80, decode it as packed gate/volume data and read another command byte.</li>
+<li>If the command is $E0-$FA, execute the effect and continue parsing.</li>
+<li>Otherwise process it as a note or instrument command and consume the duration.</li>
+</ol>
+
+<p><strong>Important distinction:</strong> The byte ranges above are interpreted in context. A byte in the $E0-$FA range is an effect when the pattern parser dispatches it to HandleEffect(). A byte in the $CA-$FF range can also be an instrument selection when it reaches PlayNote(). Do not classify all bytes in these ranges using a single global rule.</p>
+
+<p><strong>Instrument commands:</strong> E0 changes the instrument through HandleEffect(). Commands CA-FF handled by PlayNote() also select instruments, then substitute note $A4.</p>
+
+<pre>
+static void Channel_SetInstrument(SpcPlayer *p, Channel *c, uint8 instrument)
+{
+    c->instrument_id = instrument;
+
+    if (instrument &amp; 0x80)
+        instrument = instrument + 54 + p->percussion_base_id;
+
+    const uint8 *ip = p->ram + instrument * 6 + 0x3d00;
+}
+</pre>
+
+<ul>
+<li>The original instrument ID is retained in <code>c->instrument_id</code>.</li>
+<li>High-bit instrument IDs are relative percussion instrument references.</li>
+<li>Resolve the effective SPC instrument index before applying a GM mapping.</li>
+<li>Do not index the 25-entry GM table using an unresolved high-bit instrument ID.</li>
+<li>Some effective SPC instrument indices may be outside the known 0-24 instrument list. Inspect the instrument definitions before assigning a GM program.</li>
+<li>When PlayNote() receives an instrument command, it selects the instrument, substitutes note $A4, and consumes the current note duration.</li>
+<li>$C8 and $C9 are different: they consume duration without producing a playable note.</li>
+</ul>
+
+<h2>4. Effects</h2>
+<table>
+<tr><th>Effect</th><th>Function</th></tr>
+<tr><td>E0</td><td>Instrument</td></tr>
+<tr><td>E1-E2</td><td>Pan / pan fade</td></tr>
+<tr><td>E3-E4</td><td>Vibrato on / off</td></tr>
+<tr><td>E5-E6</td><td>Song volume / fade</td></tr>
+<tr><td>E7-E8</td><td>Tempo / tempo fade</td></tr>
+<tr><td>E9-EA</td><td>Global / channel transposition</td></tr>
+<tr><td>EB-EC</td><td>Tremolo on / off</td></tr>
+<tr><td>ED-EE</td><td>Channel volume / fade</td></tr>
+<tr><td>EF</td><td>Subroutine call</td></tr>
+<tr><td>F0</td><td>Vibrato fade</td></tr>
+<tr><td>F4</td><td>Fine tune</td></tr>
+<tr><td>F5-F8</td><td>Echo controls</td></tr>
+<tr><td>F9</td><td>Pitch slide</td></tr>
+<tr><td>FA</td><td>Percussion base ID</td></tr>
+</table>
+
+<p>Argument lengths are defined by the effect-length table. The current implementation uses:</p>
+<pre>
+static const uint8_t kSpcEffectLength[27] =
+{
+    1, 1, 2, 3, 0, 1, 2, 1, 2,
+    1, 1, 3, 0, 1, 2, 3, 1, 3,
+    3, 0, 1, 3, 0, 3, 3, 3, 1
+};
+</pre>
+
+<ul>
+<li>Keep the effect-length table synchronized with the actual HandleEffect() implementation.</li>
+<li>Effects with zero argument bytes must not consume an additional byte.</li>
+<li>EF calls another pattern sequence. Expand the called sequence at the current tick and continue with the caller afterward.</li>
+<li>FA changes the percussion base used to resolve high-bit instrument IDs.</li>
+<li>E9 global transposition and EA channel transposition are separate state values. Maintain both and combine them when calculating a note pitch.</li>
+<li>E5 song volume is global. ED channel volume is channel-specific. Do not treat both as the same channel controller state.</li>
+<li>For MIDI, prioritize instrument changes, pan (CC10), volume (CC7), transposition, tempo, pitch bend and subroutine expansion.</li>
+<li>Vibrato, tremolo and echo can initially be omitted.</li>
+</ul>
+
+<h2>5. Packed Gate and Volume</h2>
+<pre>
+static const uint8_t kNoteVol[16] =
+{
+    25, 50, 76, 101, 114, 127, 140, 152,
+    165, 178, 191, 203, 216, 229, 242, 252
+};
+
+static const uint8_t kNoteGateOffPct[8] =
+{
+    50, 101, 127, 152, 178, 203, 229, 252
+};
+</pre>
+
+<p>The packed byte contains two independent values:</p>
+<pre>
+gate = kNoteGateOffPct[(packed >> 4) &amp; 7];
+channelVolumeMaster = kNoteVol[packed &amp; 0x0F];
+
+noteOffDuration = max(1, noteLength * gate / 256);
+</pre>
+
+<ul>
+<li>Packed gate and volume values persist as channel state until replaced.</li>
+<li>The packed volume replaces the previous packed volume; it is not multiplied cumulatively by the previous packed volume.</li>
+<li>The note-off duration uses integer division and is clamped to at least one sequencer tick.</li>
+<li>Generate explicit MIDI note-on and note-off events.</li>
+<li>Do not use the full note duration for note-off when a packed gate value is available.</li>
+</ul>
+
+<p>The original DSP calculates final channel amplitude approximately as follows:</p>
+<pre>
+int t = (p->master_volume >> 8) * vol >> 8;
+t = t * c->channel_volume_master >> 8;
+t = t * (c->channel_volume >> 8) >> 8;
+c->final_volume = t * t >> 8;
+</pre>
+
+<p>Relevant volume state:</p>
+<ul>
+<li><code>master_volume</code>: global master volume, initially $C0 in the high byte.</li>
+<li><code>channel_volume</code>: channel volume, initially $FF in the high byte.</li>
+<li><code>channel_volume_master</code>: packed note volume multiplier, initially determined by the SPC channel initialization and updated by packed bytes.</li>
+<li>The final DSP amplitude is squared, so a linear MIDI velocity conversion is only an approximation.</li>
+<li>For MIDI velocity, calculate the effective volume independently for each note. A square-root or other perceptual mapping can be used to approximate the original amplitude response.</li>
+<li>Do not cumulatively scale an already-scaled velocity.</li>
+</ul>
+
+<h2>6. SPC Tempo Conversion</h2>
+<p>SPC tempo arguments are not BPM values. The sequencer advances through an accumulator.</p>
+
+<pre>
+t = main_tempo_accum + (uint8)(ticks * HIBYTE(tempo));
+main_tempo_accum = t;
+
+if (t >= 256)
+{
+    Port0_HandleMusic();
+    ReadPortFromSnes(p, 0);
+}
+</pre>
+
+<ul>
+<li>The accumulator is updated during Spc_Loop_Part2().</li>
+<li>The music sequencer advances when the accumulator reaches or exceeds 256.</li>
+<li>The value supplied as <code>ticks</code> is derived from <code>timer_cycles >> 6</code>.</li>
+<li>SpcPlayer_GenerateSamples() advances the DSP until the timer cycle counter reaches 64, then calls Spc_Loop_Part2().</li>
+<li>In normal operation, this generally advances the scheduler in units of one 64-cycle interval.</li>
+<li>The SFX schedulers use separate accumulators and must not be confused with the music tempo accumulator.</li>
+</ul>
+
+<p>E7 sets the tempo directly:</p>
+<pre>
+p->tempo = arg &lt;&lt; 8;
+</pre>
+
+<p>E8 starts a tempo fade. The fade duration is specified in sequencer ticks, and the target tempo is specified by the following argument.</p>
+
+<pre>
+if (p->tempo_fade_num_ticks)
+{
+    p->tempo = (--p->tempo_fade_num_ticks == 0)
+        ? p->tempo_fade_final &lt;&lt; 8
+        : p->tempo + p->tempo_fade_add;
+}
+</pre>
+
+<p>The fade increment is calculated using SpcDivHelper(). Its original signed fixed-point behavior should be reproduced rather than replaced with an assumed floating-point interpolation.</p>
+
+<pre>
+static uint16 SpcDivHelper(int a, uint8 b)
+{
+    int org_a = a;
+
+    if (a &amp; 0x100)
+        a = -a;
+
+    int q = b ? (a &amp; 0xff) / b : 0xff;
+    int r = b ? (a &amp; 0xff) % b : (a &amp; 0xff);
+    int t = (q &lt;&lt; 8) + (b ? ((r &lt;&lt; 8) / b &amp; 0xff) : 0xff);
+
+    return (org_a &amp; 0x100) ? -t : t;
+}
+</pre>
+
+<h3>6.1 DSP sample generation and scheduler timing</h3>
+
+<p>The DSP implementation has now been inspected. It establishes the real-time relationship needed to convert SPC sequencer timing into MIDI tempo events.</p>
+
+<p><strong>DSP sample generation:</strong></p>
+<pre>
+void dsp_cycle(Dsp* dsp)
+{
+    // One stereo sample is generated per call.
+    // ...
+    if (dsp->sampleOffset &lt; 534)
+    {
+        dsp->sampleBuffer[dsp->sampleOffset * 2] = totalL;
+        dsp->sampleBuffer[dsp->sampleOffset * 2 + 1] = totalR;
+        dsp->sampleOffset++;
+    }
+}
+</pre>
+
+<ul>
+<li>Each call to <code>dsp_cycle()</code> advances the DSP by one sample.</li>
+<li>The DSP accumulates 534 stereo samples in <code>sampleBuffer</code>.</li>
+<li>The SPC player source identifies the generated audio rate as 32,000 Hz.</li>
+<li>Therefore, one DSP sample represents 1/32,000 second, or 31.25 microseconds.</li>
+<li>Generating 534 samples represents 16.6875 milliseconds of audio.</li>
+</ul>
+
+<p><strong>SPC scheduler:</strong> The sample generator invokes the SPC scheduler whenever its timer-cycle accumulator reaches 64.</p>
+
+<pre>
+if (p->timer_cycles &gt;= 64)
+{
+    Spc_Loop_Part2(p, p->timer_cycles &gt;&gt; 6);
+    Spc_Loop_Part1(p);
+    p->timer_cycles &amp;= 63;
+}
+</pre>
+
+<ul>
+<li>The scheduler interval is 64 DSP samples.</li>
+<li>At 32,000 samples per second, this interval represents 64 / 32,000 = 0.002 seconds.</li>
+<li>One scheduler interval therefore represents exactly 2 milliseconds.</li>
+<li>The argument passed to <code>Spc_Loop_Part2()</code> is the number of elapsed 64-sample intervals. In normal operation it is generally one.</li>
+<li>The music tempo accumulator uses the high byte of the SPC tempo value to determine how many scheduler intervals are required to advance the music sequencer.</li>
+<li>The DSP's 534-sample buffer boundary does not define the sequencer tick. The scheduler continues across buffer boundaries because <code>timer_cycles</code> is retained.</li>
+</ul>
+
+<p><strong>Important distinction:</strong> <code>dsp_getSamples()</code> resamples the buffered 534 samples to the requested output frame size. It does not determine SPC sequencer timing.</p>
+
+<pre>
+void dsp_getSamples(Dsp* dsp, int16_t* sampleData,
+                    int samplesPerFrame, int numChannels)
+{
+    float adder = 534.0f / samplesPerFrame;
+    float location = 0.0f;
+
+    // Copy/resample from the 534-sample internal buffer.
+    // ...
+
+    dsp->sampleOffset = 0;
+}
+</pre>
+
+<ul>
+<li>The output resampling ratio affects the number of samples delivered to the host audio device, not the original SPC time represented by the buffer.</li>
+<li>Resetting <code>sampleOffset</code> to zero allows the next 534 DSP samples to be generated.</li>
+<li>Do not use the host audio frame size or resampling ratio to calculate SPC sequencer tempo.</li>
+<li>Do not confuse the 534-sample buffer length with the 64-sample scheduler interval.</li>
+</ul>
+
+<h3>6.2 Exact SPC sequencer tick duration</h3>
+
+<p>Let <code>T</code> be the high byte of the SPC tempo value:</p>
+
+<pre>
+T = HIBYTE(p->tempo);
+</pre>
+
+<p>Each scheduler interval adds <code>T</code> to an 8-bit accumulator. A music sequencer tick occurs whenever the accumulated value reaches or exceeds 256.</p>
+
+<p>At a constant tempo, the average number of scheduler intervals per sequencer tick is:</p>
+
+<pre>
+schedulerIntervalsPerTick = 256.0 / T;
+</pre>
+
+<p>Each scheduler interval lasts 0.002 seconds, so the average sequencer tick duration is:</p>
+
+<pre>
+sequencerTickSeconds = (256.0 / T) * 0.002;
+sequencerTickSeconds = 0.512 / T;
+</pre>
+
+<p>This is the exact average timing relationship for a constant tempo. Individual tick intervals can alternate between adjacent numbers of scheduler intervals because the accumulator preserves its fractional remainder.</p>
+
+<p>For MIDI conversion, use 48 MIDI ticks per quarter note. The corresponding MIDI microseconds per quarter note are:</p>
+
+<pre>
+microsecondsPerQuarterNote =
+    sequencerTickSeconds * 48 * 1000000;
+
+microsecondsPerQuarterNote = 24576000 / T;
+</pre>
+
+<p>The corresponding approximate BPM is:</p>
+
+<pre>
+BPM = 60000000 / microsecondsPerQuarterNote;
+BPM = T * 2.44140625;
+</pre>
+
+<p>Examples:</p>
+
+<table>
+<tr><th>SPC tempo byte</th><th>MIDI microseconds per quarter note</th><th>Approximate BPM</th></tr>
+<tr><td>23</td><td>1,068,521.74</td><td>56.15</td></tr>
+<tr><td>29</td><td>847,448.28</td><td>70.80</td></tr>
+<tr><td>32</td><td>768,000</td><td>78.13</td></tr>
+<tr><td>41</td><td>599,414.63</td><td>100.10</td></tr>
+<tr><td>43</td><td>571,534.88</td><td>104.98</td></tr>
+</table>
+
+<p><strong>Example:</strong> Song 1 starts with E7 tempo 29. Its initial MIDI tempo is approximately 847,448 microseconds per quarter note, or 70.8 BPM. An E8 fade to 41 changes the MIDI tempo toward approximately 599,415 microseconds per quarter note.</p>
+
+<h3>6.3 Tempo fades</h3>
+
+<p>E8 changes the SPC tempo over a specified number of sequencer ticks. The original emulator updates the tempo fade once per sequencer tick using its fixed-point increment.</p>
+
+<ul>
+<li>Do not convert only the initial and final tempo values into a single MIDI tempo. The intermediate fade values affect playback timing.</li>
+<li>Reproduce the original fade counter and <code>SpcDivHelper()</code> arithmetic, including its signed behavior and final target assignment.</li>
+<li>Each fade update changes the high byte of the tempo used by the scheduler. Preserve the complete fixed-point tempo state when reproducing the accumulator.</li>
+<li>Generate a MIDI tempo change for each sequencer tick at which the effective tempo changes.</li>
+<li>Convert each tempo value using the same relationship: <code>24576000 / HIBYTE(tempo)</code> microseconds per quarter note, assuming 48 MIDI ticks per quarter note.</li>
+<li>Use the actual sequencer timeline position for each tempo change, not the order in which individual channel patterns happened to be decoded.</li>
+<li>When multiple channels contain tempo commands, process them in original execution order. Do not decode all of one channel's tempo changes before another channel's events and assume that this is chronological playback order.</li>
+</ul>
+
+<p><strong>Tempo state and event ordering:</strong> The SPC music sequencer is shared by all eight channels. A correct offline conversion must reconstruct the order in which the original sequencer executes commands. Tempo commands are global state changes, not independent per-channel MIDI events.</p>
+
+<h3>6.4 MIDI tempo implementation</h3>
+
+<p>For the current converter, use:</p>
+
+<pre>
+song.BeginTimeline(48);
+song.AddTempoChange(tick, microsecondsPerQuarterNote);
+</pre>
+
+<p>At a constant SPC tempo:</p>
+
+<pre>
+static unsigned int SpcTempoToMidiMicroseconds(uint8_t tempo)
+{
+    if (tempo == 0)
+        return 0;
+
+    return (24576000u + tempo / 2) / tempo;
+}
+</pre>
+
+<p>Use a zero result as an invalid-tempo condition; do not emit an invalid MIDI tempo event.</p>
+
+<p>For tempo fades, reproduce the original fixed-point fade and accumulator behavior, then emit tempo changes at the corresponding sequencer timeline positions. The conversion formula above gives the average MIDI tempo for each constant SPC tempo value.</p>
+
+<p><strong>Timing limitation:</strong> The formula gives the average duration of a sequencer tick at a constant tempo. The original accumulator can distribute scheduler intervals unevenly between adjacent ticks. A MIDI tempo map represents average musical timing and cannot reproduce every individual 2 ms scheduler boundary exactly. For normal music conversion this is the appropriate representation.</p>
+
+<h2>7. Instrument Mapping</h2>
+<pre>
+static const uint8_t kSpcToGmInstrument[25] =
+{
+    122, 122, 47, 80, 81, 122, 81, 80, 122,
+    48, 48, 57, 0, 10, 4, 46, 122, 56,
+    58, 0, 0, 53, 73, 24, 122
+};
+</pre>
+
+<p>GM program numbers are zero-based. Current octave adjustment: +24 semitones.</p>
+
+<table>
+<tr><th>SPC instrument</th><th>GM program</th><th>Notes</th></tr>
+<tr><td>2 — Timpani</td><td>47</td><td>Melodic instrument, not percussion channel</td></tr>
+<tr><td>9-10 — Strings</td><td>48</td><td>GM String Ensemble 1</td></tr>
+<tr><td>11 — Trombone</td><td>57</td><td>GM Trombone</td></tr>
+<tr><td>12 — Crash Cymbal</td><td>0</td><td>Use percussion note 49 instead</td></tr>
+<tr><td>13 — Ocarina</td><td>10</td><td>GM Music Box</td></tr>
+<tr><td>14 — Electric Piano</td><td>4</td><td>GM Electric Piano 1</td></tr>
+<tr><td>15 — Harp</td><td>46</td><td>GM Harp</td></tr>
+<tr><td>17 — Trumpet</td><td>56</td><td>GM Trumpet</td></tr>
+<tr><td>18 — Tuba</td><td>58</td><td>GM Tuba</td></tr>
+<tr><td>19-20 — Snare</td><td>0</td><td>Use percussion note 38 instead</td></tr>
+<tr><td>21 — Voice Ooh</td><td>53</td><td>GM Voice Oohs</td></tr>
+<tr><td>22 — Flute</td><td>73</td><td>GM Flute</td></tr>
+<tr><td>23 — Steel Guitar</td><td>24</td><td>GM Nylon Guitar</td></tr>
+</table>
+
+<ul>
+<li>SPC 12: Crash Cymbal 1, MIDI note 49.</li>
+<li>SPC 19 and 20: Acoustic Snare, MIDI note 38.</li>
+<li>Use MIDI channel 10 (zero-based channel 9) for percussion.</li>
+<li>Do not treat timpani as a drum instrument.</li>
+<li>SPC instruments 0, 1, 5, 8, 16 and 24 currently use fallback program 122.</li>
+<li>Some SPC instruments are noise or special effects and do not have a good GM equivalent.</li>
+<li>Current percussion velocity scaling values: snare 55 and crash cymbal 75.</li>
+<li>The octave offset is a current tuning value, not a guaranteed universal mapping. Validate against the actual song playback.</li>
+</ul>
+
+<h2>8. Sound Effects</h2>
+<p>SFX use APU input ports 1, 2 and 3, independently of music.</p>
+
+<table>
+<tr><th>Port</th><th>Pointer table</th><th>Behavior</th></tr>
+<tr><td>1</td><td>$17C0</td><td>Lookup through $1800; supports two channels</td></tr>
+<tr><td>2</td><td>$1820</td><td>ID and pan encoded together</td></tr>
+<tr><td>3</td><td>$191C</td><td>ID and pan encoded together</td></tr>
+</table>
+
+<pre>
+soundId = value &amp; 0x3F;
+pan = value &amp; 0xC0;
+</pre>
+
+<ul>
+<li>Port 1 input is translated through the lookup table at $1800.</li>
+<li>Port 1 uses a pointer at $17C0 plus an index derived from the translated ID.</li>
+<li>Port 1 can use channels 6 and 7.</li>
+<li>Port 1 commands with bit 7 set trigger a fade/stop behavior when active.</li>
+<li>Port 1 command 5 has special handling when a sound is already active.</li>
+<li>Ports 2 and 3 use configuration and echo tables in their respective banks.</li>
+<li>Port 2 configuration starts at $189E and echo data at $18DD.</li>
+<li>Port 3 configuration starts at $199A and echo data at $19D8.</li>
+<li>Port 2 and Port 3 use the lower six bits as the sound ID and the upper two bits as pan flags.</li>
+<li>Port commands are not necessarily final SFX IDs.</li>
+<li>ReadPortFromSnes() only reports a command when the input value changes. Repeated writes of the same value do not necessarily retrigger a sound.</li>
+<li>SFX patterns use a separate parser and timing system. Do not pass them through the music pattern decoder.</li>
+<li>Port 2 and Port 3 allocate sound channels independently and use their own configuration data.</li>
+</ul>
+
+<p>Capture APU writes through the existing callback, then resolve commands through the loaded bank tables.</p>
+
+<p>The current callback architecture is:</p>
+<pre>
+typedef struct ZeldaAudioCallbacks
+{
+    void *userData;
+    void (*OnMusicCommand)(void *userData, uint8 track);
+    void (*OnApuWrite)(void *userData, uint8 port, uint8 value);
+} ZeldaAudioCallbacks;
+</pre>
+
+<ul>
+<li><code>OnMusicCommand</code> receives music commands sent through the game audio interface.</li>
+<li><code>OnApuWrite</code> receives writes to APU input ports.</li>
+<li>The callback captures the raw port and value; it does not itself decode the final SFX ID.</li>
+<li>Use the original SPC port handlers and loaded sound-bank tables to resolve the actual sound sequence.</li>
+<li>Do not assume every APU write is a new sound trigger. The SPC checks for changed input values.</li>
+</ul>
+
+<h2>9. Current Song and Bank Findings</h2>
+<p>The primary intro bank contains 27 song-table entries. The first 15 nonzero pointers are:</p>
+
+<table>
+<tr><th>Song ID</th><th>Pointer</th></tr>
+<tr><td>1</td><td>$D036</td></tr>
+<tr><td>2</td><td>$D0FF</td></tr>
+<tr><td>3</td><td>$D86A</td></tr>
+<tr><td>4</td><td>$DCA7</td></tr>
+<tr><td>5</td><td>$DEE5</td></tr>
+<tr><td>6</td><td>$E36A</td></tr>
+<tr><td>7</td><td>$E8DC</td></tr>
+<tr><td>8</td><td>$EE11</td></tr>
+<tr><td>9</td><td>$EF6D</td></tr>
+<tr><td>10</td><td>$F813</td></tr>
+<tr><td>11</td><td>$2880</td></tr>
+<tr><td>12</td><td>$F8F6</td></tr>
+<tr><td>13</td><td>$2B00</td></tr>
+<tr><td>14</td><td>$2FA6</td></tr>
+<tr><td>15</td><td>$FAFA</td></tr>
+</table>
+
+<p>Entries 16-27 are zero in the inspected table.</p>
+
+<p>Known Song 1 diagnostics:</p>
+<ul>
+<li>Song address: $D036.</li>
+<li>First phrase: $D03C.</li>
+<li>Channel 0 pattern starts at $D04C and ends at $D0A2, tick 372.</li>
+<li>Channel 1 starts at $D0A3 and ends at $D0FE, tick 1488.</li>
+<li>Channel 2 starts at $D0C1 and ends at $D0FE, tick 1116.</li>
+<li>Channel 3 starts at $D0E0 and ends at $D0FE, tick 744.</li>
+<li>Channel 4 starts at $D0EE and ends at $D0FE, tick 372.</li>
+<li>Channels 5-7 are empty in this phrase.</li>
+<li>The phrase end is tick 1488, the maximum channel end.</li>
+<li>Tempo starts with E7 value 29, then E8 fades to 41 over 140 ticks, followed by another E8 fade to 23 over 120 ticks.</li>
+<li>Later phrase data includes an E7 tempo value of 43.</li>
+<li>Song 1 uses Harp extensively in its first phrase.</li>
+<li>Later phrases use Trombone, Trumpet, Timpani, Snare and Crash Cymbal.</li>
+<li>Reusable patterns such as $FD57 and $FD83 must be expanded at each call site.</li>
+</ul>
+
+<h2>10. Existing MIDI Conversion API</h2>
+<p>The LVGD MIDI song timeline API used by the converter is:</p>
+<pre>
+bool BeginTimeline(unsigned int ticksPerQuarter);
+bool AddTimelineEvent(unsigned int tick, unsigned char status,
+                      unsigned char data1, unsigned char data2);
+bool AddTempoChange(unsigned int tick, unsigned int microsecondsPerBeat);
+bool FinishTimeline(unsigned int lengthTicks);
+</pre>
+
+<ul>
+<li>Use timeline events rather than step-based events for converted SPC songs.</li>
+<li>Use explicit note-on and note-off events.</li>
+<li>Use MIDI status bytes with the zero-based channel in the low nibble.</li>
+<li>Use channel 9 for percussion.</li>
+<li>Use CC7 for channel volume and CC10 for pan where appropriate.</li>
+<li>Use pitch bend for pitch slides where the original behavior can be approximated accurately.</li>
+<li>Sort simultaneous events carefully: note-offs should generally occur before note-ons at the same tick when reusing the same pitch and channel.</li>
+<li>Use <code>MidiPlayer.Play()</code> after successfully building the timeline.</li>
+<li>For this project, use 48 MIDI ticks per quarter note so the SPC tempo conversion formula in Section 6 applies directly.</li>
+</ul>
+
+<h2>11. Implementation Order</h2>
+<ol>
+<li>Preserve the current working parser.</li>
+<li>Correct instrument commands and percussion-relative resolution.</li>
+<li>Implement packed gate and per-note volume.</li>
+<li>Implement the SPC tempo accumulator and exact fixed-point tempo fades.</li>
+<li>Convert SPC tempo values into MIDI tempo using the verified 32 kHz DSP sample rate and 64-sample scheduler interval.</li>
+<li>Reconstruct chronological tempo-command execution across all eight channels.</li>
+<li>Add pan and volume effects.</li>
+<li>Maintain separate global and channel transposition state.</li>
+<li>Implement additional useful MIDI-compatible effects.</li>
+<li>Validate songs, phrase transitions and loops.</li>
+<li>Decode SFX commands and create an SFX mapping.</li>
+<li>Only then remove unnecessary SPC700, APU and DSP emulation.</li>
+</ol>
+
+<h2>12. Known Incomplete Work and Cautions</h2>
+<ul>
+<li>The current parser is a first-pass converter, not a complete SPC sequencer implementation.</li>
+<li>Packed gate and volume parsing has been identified, but must be integrated into note generation.</li>
+<li>Instrument commands in the $CA-$FF range need correct handling in the PlayNote context.</li>
+<li>High-bit instrument IDs require percussion-relative resolution before GM mapping.</li>
+<li>Global song volume and per-channel volume need separate state.</li>
+<li>Global and channel transposition need separate state.</li>
+<li>Tempo effects and fades must be reproduced with the original accumulator and fade arithmetic.</li>
+<li>The DSP timing relationship is now established: 32 kHz samples, 64 samples per scheduler interval, and 2 ms per scheduler interval.</li>
+<li>The 534-sample internal DSP buffer is a buffering boundary, not the sequencer timing interval.</li>
+<li>At constant tempo T, the average sequencer tick duration is 0.512 / T seconds.</li>
+<li>With 48 MIDI ticks per quarter note, MIDI tempo is 24,576,000 / T microseconds per quarter note.</li>
+<li>Tempo fades must be converted into a chronological MIDI tempo map. Applying each channel's tempo changes in isolation is incorrect.</li>
+<li>Pan conversion must be based on the SPC pan representation, not an assumed 0-255 linear scale.</li>
+<li>F9 pitch slide and FA percussion base behavior still need implementation or deliberate omission.</li>
+<li>Vibrato and tremolo are not fully implemented in the original supplied emulator code. Tremolo handlers include unimplemented functionality.</li>
+<li>Do not remove SPC emulator components until music conversion and SFX command decoding are validated.</li>
+</ul>
+
+<h2>13. Core Principle</h2>
+<p><strong>SPC data is a sequencer language, not MIDI-like note data. Reproduce its control flow, channel state, instrument selection and timing first, then translate the resulting events into MIDI.</strong></p>

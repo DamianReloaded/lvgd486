@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 # ============================================================
 # LVGD486 - Build Binutils 2.15
@@ -13,11 +13,25 @@ set -e
 
 LOG_DIR="/home/user/scripts"
 LOG_FILE="${LOG_DIR}/log.txt"
+LOG_PIPE="${LOG_DIR}/log.pipe"
 
 mkdir -p "$LOG_DIR" || exit 1
-touch "$LOG_FILE" || exit 1
+rm -f "$LOG_PIPE"
+mkfifo "$LOG_PIPE" || exit 1
 
-exec > "$LOG_FILE" 2>&1
+tee "$LOG_FILE" < "$LOG_PIPE" &
+TEE_PID=$!
+
+exec > "$LOG_PIPE" 2>&1
+
+cleanup()
+{
+    exec 1>&- 2>&-
+    wait "$TEE_PID"
+    rm -f "$LOG_PIPE"
+}
+
+trap cleanup EXIT
 
 echo "LVGD486 - Binutils build started"
 echo "Log: ${LOG_FILE}"
@@ -282,20 +296,32 @@ cd "$BUILD_DIR" ||
 
 echo "Configuring Binutils 2.15..."
 
-env CC="$GCC4_CC" \
-    "$SOURCE_DIR/configure" \
-        --prefix=/usr/local \
-        --disable-nls \
-        --disable-werror
+CC="$GCC4_CC" \
+CXX="/usr/local/gcc-4.0.2/bin/g++" \
+CFLAGS="-O2 -march=i486" \
+CXXFLAGS="-O2 -march=i486" \
+LDFLAGS="--static" \
+"$SOURCE_DIR/configure" \
+    --prefix=/usr/local \
+    --disable-nls \
+    --disable-werror
 
 # ============================================================
-# Build
+# Configure host subdirectories
+# ============================================================
+
+echo "Configuring Binutils host subdirectories..."
+
+"$MAKE_EXECUTABLE" configure-host
+
+# ============================================================
+# Build statically linked Binutils
 # ============================================================
 
 echo
-echo "Building Binutils 2.15..."
+echo "Building Binutils 2.15 with static linking..."
 
-"$MAKE_EXECUTABLE" -j"$JOBS"
+"$MAKE_EXECUTABLE" -j"$JOBS" LDFLAGS="-all-static"
 
 # ============================================================
 # Verify build outputs
@@ -309,6 +335,23 @@ for OUTPUT in \
 do
     [ -x "$OUTPUT" ] ||
         fail "Expected build output missing: ${OUTPUT}"
+done
+
+# ============================================================
+# Verify static linking
+# ============================================================
+
+for OUTPUT in \
+    "${BUILD_DIR}/gas/as-new" \
+    "${BUILD_DIR}/ld/ld-new" \
+    "${BUILD_DIR}/binutils/ar" \
+    "${BUILD_DIR}/binutils/ranlib"
+do
+    if readelf -l "$OUTPUT" | grep -q INTERP; then
+        fail "Dynamically linked executable detected: ${OUTPUT}"
+    fi
+
+    echo "Static executable verified: ${OUTPUT}"
 done
 
 # ============================================================

@@ -343,6 +343,44 @@ LDFLAGS="$LDFLAGS" \
     fail "e2fsprogs configuration failed."
 
 # ============================================================
+# Disable UUID debugging utility
+#
+# uuid_time is a debugging utility that links dynamically.
+# It is not required by the distro.
+# ============================================================
+
+echo
+echo "============================================================"
+echo "Disabling UUID debugging utility"
+echo "============================================================"
+
+UUID_MAKEFILE="${BUILD_DIR}/lib/uuid/Makefile"
+UUID_MAKEFILE_TEMP="${UUID_MAKEFILE}.tmp"
+
+[ -f "$UUID_MAKEFILE" ] ||
+    fail "UUID Makefile not found: ${UUID_MAKEFILE}"
+
+grep -q '^all:: tst_uuid uuid_time ' "$UUID_MAKEFILE" ||
+    fail "Expected UUID all target was not found."
+
+sed 's/^all:: tst_uuid uuid_time /all:: tst_uuid /' \
+    "$UUID_MAKEFILE" > "$UUID_MAKEFILE_TEMP" ||
+    fail "Could not update UUID Makefile."
+
+grep -q '^all:: tst_uuid ' "$UUID_MAKEFILE_TEMP" ||
+    fail "UUID all target modification failed."
+
+if grep '^all::' "$UUID_MAKEFILE_TEMP" | grep -q 'uuid_time'; then
+    rm -f "$UUID_MAKEFILE_TEMP"
+    fail "uuid_time is still included in the UUID all target."
+fi
+
+mv "$UUID_MAKEFILE_TEMP" "$UUID_MAKEFILE" ||
+    fail "Could not replace UUID Makefile."
+
+echo "UUID debugging utility disabled."
+
+# ============================================================
 # Verify configure selected the requested compiler
 # ============================================================
 

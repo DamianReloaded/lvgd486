@@ -1,4 +1,3 @@
-
 #!/bin/sh
 
 # ============================================================
@@ -7,10 +6,46 @@
 # Bootstrap compiler: GCC 3.3
 # Default distro compiler: GCC 4.0.2
 #
+# Build configuration:
+#   - Target architecture: i486
+#   - Languages: C, C++
+#   - Static host executables
+#   - No shared runtime libraries
+#
 # Installation is performed separately by the staging installer.
 # ============================================================
 
 set -e
+
+# ============================================================
+# Logging
+# ============================================================
+
+LOG_DIR="/home/user/scripts"
+LOG_FILE="${LOG_DIR}/log.txt"
+LOG_PIPE="${LOG_DIR}/log.pipe"
+
+mkdir -p "$LOG_DIR" || exit 1
+rm -f "$LOG_PIPE"
+mkfifo "$LOG_PIPE" || exit 1
+
+tee "$LOG_FILE" < "$LOG_PIPE" &
+TEE_PID=$!
+
+exec > "$LOG_PIPE" 2>&1
+
+cleanup()
+{
+    exec 1>&- 2>&-
+    wait "$TEE_PID"
+    rm -f "$LOG_PIPE"
+}
+
+trap cleanup EXIT
+
+echo "LVGD486 - GCC 4.0.2 build started"
+echo "Log: ${LOG_FILE}"
+echo
 
 # ============================================================
 # Constants
@@ -20,7 +55,6 @@ SOURCES_DIR="/home/user/sources"
 SOURCE_DIR="${SOURCES_DIR}/gcc-4.0.2"
 BUILD_DIR="${SOURCES_DIR}/build/gcc-4.0.2"
 
-# GCC 4.0.2 will be the default compiler in the staged distro.
 INSTALL_PREFIX="/usr"
 
 BOOTSTRAP_CC="/usr/bin/gcc-3.3"
@@ -34,7 +68,9 @@ BOOTSTRAP_GCC_VERSION="3.3"
 
 CONFIGURE_SCRIPT="${SOURCE_DIR}/configure"
 
-# Set CLEAN_BUILD=1 to discard the existing GCC build directory.
+LDFLAGS="-static"
+
+# Set CLEAN_BUILD=1 to discard the existing build directory.
 CLEAN_BUILD="${CLEAN_BUILD:-1}"
 
 # ============================================================
@@ -43,7 +79,9 @@ CLEAN_BUILD="${CLEAN_BUILD:-1}"
 
 fail()
 {
-    echo "ERROR: $*" >&2
+    echo
+    echo "ERROR: $*"
+    echo "Build stopped. Log: ${LOG_FILE}"
     exit 1
 }
 
@@ -54,7 +92,7 @@ run()
 }
 
 # ============================================================
-# Prerequisites
+# Verify environment
 # ============================================================
 
 [ "$(id -u)" -eq 0 ] ||
@@ -67,10 +105,10 @@ run()
     fail "Bootstrap C++ compiler not found: $BOOTSTRAP_CXX"
 
 [ -x "$MAKE_EXECUTABLE" ] ||
-    fail "GNU Make not found at $MAKE_EXECUTABLE. Run 12-build-make.sh first."
+    fail "GNU Make not found at $MAKE_EXECUTABLE."
 
 [ -x "$CONFIGURE_SCRIPT" ] ||
-    fail "GCC $GCC_VERSION configure script not found: $CONFIGURE_SCRIPT"
+    fail "GCC configure script not found: $CONFIGURE_SCRIPT"
 
 [ -f "$SOURCE_DIR/gcc/Makefile.in" ] ||
     fail "GCC source tree appears incomplete: $SOURCE_DIR"
@@ -82,27 +120,23 @@ ACTUAL_MAKE_VERSION=$(
 [ "$ACTUAL_MAKE_VERSION" = "$MAKE_VERSION_REQUIRED" ] ||
     fail "Expected GNU Make $MAKE_VERSION_REQUIRED, found $ACTUAL_MAKE_VERSION."
 
-ACTUAL_BOOTSTRAP_CC_VERSION=$(
-    "$BOOTSTRAP_CC" -dumpversion
-)
+ACTUAL_BOOTSTRAP_CC_VERSION=$("$BOOTSTRAP_CC" -dumpversion)
 
 case "$ACTUAL_BOOTSTRAP_CC_VERSION" in
     3.3|3.3.*)
         ;;
     *)
-        fail "Expected GCC 3.3, found version $ACTUAL_BOOTSTRAP_CC_VERSION at $BOOTSTRAP_CC."
+        fail "Expected GCC $BOOTSTRAP_GCC_VERSION, found $ACTUAL_BOOTSTRAP_CC_VERSION."
         ;;
 esac
 
-ACTUAL_BOOTSTRAP_CXX_VERSION=$(
-    "$BOOTSTRAP_CXX" -dumpversion
-)
+ACTUAL_BOOTSTRAP_CXX_VERSION=$("$BOOTSTRAP_CXX" -dumpversion)
 
 case "$ACTUAL_BOOTSTRAP_CXX_VERSION" in
     3.3|3.3.*)
         ;;
     *)
-        fail "Expected GCC 3.3 C++ compiler, found version $ACTUAL_BOOTSTRAP_CXX_VERSION at $BOOTSTRAP_CXX."
+        fail "Expected G++ $BOOTSTRAP_GCC_VERSION, found $ACTUAL_BOOTSTRAP_CXX_VERSION."
         ;;
 esac
 
@@ -111,6 +145,26 @@ echo "Bootstrap C compiler:"
 
 echo "Bootstrap C++ compiler:"
 "$BOOTSTRAP_CXX" --version | head -n 1
+
+echo
+echo "GNU Make: $ACTUAL_MAKE_VERSION"
+echo "Static linker flags: $LDFLAGS"
+
+# ============================================================
+# Clean host environment
+# ============================================================
+
+unset LIBRARY_PATH
+unset CPATH
+unset C_INCLUDE_PATH
+unset CPLUS_INCLUDE_PATH
+unset PKG_CONFIG_PATH
+unset CFLAGS
+unset CXXFLAGS
+unset CPPFLAGS
+unset LD_LIBRARY_PATH
+
+export LDFLAGS
 
 # ============================================================
 # Prepare build directory
@@ -121,17 +175,24 @@ echo "============================================================"
 echo "Preparing GCC ${GCC_VERSION} build"
 echo "============================================================"
 
-if [ "$CLEAN_BUILD" = "1" ]; then
-    echo "Removing existing GCC build directory:"
-    echo "$BUILD_DIR"
+[ "$BUILD_DIR" = "${SOURCES_DIR}/build/gcc-${GCC_VERSION}" ] ||
+    fail "Unexpected build directory path: $BUILD_DIR"
 
-    [ "$BUILD_DIR" = "${SOURCES_DIR}/build/gcc-${GCC_VERSION}" ] ||
-        fail "Refusing to remove unexpected build directory: $BUILD_DIR"
-
-    run rm -rf "$BUILD_DIR"
-elif [ "$CLEAN_BUILD" != "0" ]; then
-    fail "CLEAN_BUILD must be 0 or 1."
-fi
+case "$CLEAN_BUILD" in
+    1)
+        if [ -d "$BUILD_DIR" ]; then
+            echo "Removing previous build directory:"
+            echo "$BUILD_DIR"
+            run rm -rf "$BUILD_DIR"
+        fi
+        ;;
+    0)
+        echo "Keeping existing build directory."
+        ;;
+    *)
+        fail "CLEAN_BUILD must be 0 or 1."
+        ;;
+esac
 
 run mkdir -p "$BUILD_DIR"
 
@@ -152,25 +213,31 @@ echo "Bootstrap C++ compiler: $BOOTSTRAP_CXX"
 echo "Installation prefix:    $INSTALL_PREFIX"
 echo "Target architecture:    i486"
 echo "Languages:               C, C++"
-
-# Prevent host environment variables from injecting unrelated
-# include paths or libraries into this legacy compiler build.
-unset LIBRARY_PATH
-unset CPATH
-unset C_INCLUDE_PATH
-unset CPLUS_INCLUDE_PATH
-unset PKG_CONFIG_PATH
+echo "Linker flags:            $LDFLAGS"
 
 CC="$BOOTSTRAP_CC" \
 CXX="$BOOTSTRAP_CXX" \
+LDFLAGS="$LDFLAGS" \
 "$CONFIGURE_SCRIPT" \
     --prefix="$INSTALL_PREFIX" \
     --enable-languages=c,c++ \
     --disable-nls \
     --disable-multilib \
+    --disable-shared \
     --with-arch=i486 \
     --with-tune=i486 ||
     fail "GCC configuration failed."
+
+# ============================================================
+# Configure host subdirectories
+# ============================================================
+
+echo
+echo "============================================================"
+echo "Configuring GCC host subdirectories"
+echo "============================================================"
+
+run "$MAKE_EXECUTABLE" LDFLAGS="$LDFLAGS" configure-host
 
 # ============================================================
 # Build GCC 4.0.2
@@ -181,8 +248,9 @@ echo "============================================================"
 echo "Building GCC ${GCC_VERSION}"
 echo "============================================================"
 
-# Use one job for this legacy compiler to minimize memory usage.
-run "$MAKE_EXECUTABLE" -j1
+echo "Enforcing static linking with: $LDFLAGS"
+
+run "$MAKE_EXECUTABLE" -j1 LDFLAGS="$LDFLAGS"
 
 # ============================================================
 # Verify build outputs
@@ -205,6 +273,26 @@ ls -l "$GCC_BUILD_EXECUTABLE"
     fail "Built GCC executable failed to run."
 
 # ============================================================
+# Verify static linking
+# ============================================================
+
+echo
+echo "============================================================"
+echo "Verifying static linking"
+echo "============================================================"
+
+if readelf -l "$GCC_BUILD_EXECUTABLE" | grep -q INTERP; then
+    fail "GCC xgcc is dynamically linked."
+fi
+
+echo "Static executable verified: $GCC_BUILD_EXECUTABLE"
+
+echo
+echo "Checking runtime dependencies:"
+
+ldd "$GCC_BUILD_EXECUTABLE" || true
+
+# ============================================================
 # Installation instructions
 # ============================================================
 
@@ -218,8 +306,15 @@ echo
 echo "Configured installation prefix:"
 echo "  $INSTALL_PREFIX"
 echo
+echo "Static linking:"
+echo "  Enabled"
+echo
+echo "Shared runtime libraries:"
+echo "  Disabled"
+echo
 echo "This script does not install GCC into the host system."
-echo "Install it into the distro staging tree using:"
+echo
+echo "Install into the distro staging tree using:"
 echo
 echo "  cd $BUILD_DIR"
 echo "  $MAKE_EXECUTABLE install DESTDIR=/home/user/distrodev"
@@ -230,5 +325,7 @@ echo "  /home/user/distrodev/usr/bin/g++"
 echo
 echo "GCC 5.4.0 should remain a separate additional toolchain at:"
 echo "  /home/user/distrodev/usr/local/gcc-5.4.0"
+echo
+echo "Log: ${LOG_FILE}"
 
 exit 0
