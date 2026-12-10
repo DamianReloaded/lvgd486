@@ -1,4 +1,3 @@
-
 #!/bin/sh
 
 # ============================================================
@@ -59,8 +58,8 @@ BINUTILS_TOOL_DIR="${BUILD_DIR}/binutils-tools"
 # Initialize logging
 # ============================================================
 
-mkdir -p "$LOG_DIR"
-exec > "$LOG_FILE" 2>&1
+#mkdir -p "$LOG_DIR"
+#exec > "$LOG_FILE" 2>&1
 
 # ============================================================
 # Error handling
@@ -473,6 +472,8 @@ env -i \
     AR="${BINUTILS_TOOL_DIR}/ar" \
     RANLIB="${BINUTILS_TOOL_DIR}/ranlib" \
     "$CONFIGURE_SCRIPT" \
+	--build=i686-pc-linux-gnu \
+	--host=i486-pc-linux-gnu \
     --prefix=/usr \
     --with-headers="$KERNEL_HEADERS_DIR" \
     --with-binutils="$BINUTILS_TOOL_DIR" \
@@ -483,6 +484,21 @@ env -i \
 
 echo
 echo "glibc configure completed successfully."
+
+echo
+echo "============================================================"
+echo "Verifying glibc architecture selection"
+echo "============================================================"
+
+if ! grep -q '^config-machine = i486$' config.make; then
+    fail "glibc did not select i486. Check config.make."
+fi
+
+if grep '^config-sysdirs =' config.make | grep -q 'sysdeps/i386/i686'; then
+    fail "glibc selected i686-specific sysdeps."
+fi
+
+echo "Verified i486 sysdeps selection."
 
 # ============================================================
 # Build glibc
