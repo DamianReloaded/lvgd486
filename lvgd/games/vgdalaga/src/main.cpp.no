@@ -1,0 +1,1858 @@
+
+// Emacs style mode select -*- C++ -*-
+//-----------------------------------------------------------------------------
+// LVGD486 - Galaga
+// Target: Linux 2.4 / Intel 80486
+// Compiler: GCC 5.4, experimental C++17
+// Video: VGA Mode 13h, 320x200, 256 colors
+//
+// No STL. No dynamic game-object allocation.
+// Fixed-size arrays and static game objects.
+//-----------------------------------------------------------------------------
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include "vgd/Display/DisplayMode13h.hpp"
+#include "vgd/Input/Keyboard.hpp"
+#include "vgd/Input/Joystick.hpp"
+#include "vgd/Input/Mouse.hpp"
+#include "vgd/Sound/Sound.hpp"
+#include "vgd/Sound/AudioMixer.hpp"
+
+using namespace vgd;
+
+//-----------------------------------------------------------------------------
+// Constants
+//-----------------------------------------------------------------------------
+
+static const int ScreenWidth = 320;
+static const int ScreenHeight = 200;
+static const int MaxEnemies = 40;
+static const int MaxPlayerShots = 64;
+static const int MaxEnemyShots = 64;
+static const int MaxStars = 48;
+static const int FixedOne = 256;
+static const int FrameRate = 60;
+static const int PlayerStartX = 160;
+static const int PlayerStartY = 178;
+static const int GameMaxLevel = 255;
+
+static const int StateMenu = 0;
+static const int StateAttract = 1;
+static const int StatePlaying = 2;
+static const int StateBonus = 3;
+static const int StateGameOver = 4;
+static const int StateVictory = 5;
+
+static const int EnemyBee = 0;
+static const int EnemyButterfly = 1;
+static const int EnemyBoss = 2;
+static const int EnemyScorpion = 3;
+static const int EnemyBosconian = 4;
+static const int EnemyGalaxian = 5;
+static const int EnemyDragonfly = 6;
+static const int EnemySatellite = 7;
+static const int EnemyStarship = 8;
+
+static const int EnemyStateInactive = 0;
+static const int EnemyStateEntering = 1;
+static const int EnemyStateFormation = 2;
+static const int EnemyStateDiving = 3;
+static const int EnemyStateReturning = 4;
+static const int EnemyStateBonus = 5;
+
+static const int InputLeft = 1;
+static const int InputRight = 2;
+static const int InputFire = 4;
+static const int InputCoin = 8;
+static const int InputStart = 16;
+static const int InputPause = 32;
+static const int InputQuit = 64;
+
+//-----------------------------------------------------------------------------
+// Devices
+//-----------------------------------------------------------------------------
+
+static DisplayMode13h Display;
+static Keyboard KeyboardInput;
+static Joystick JoystickInput;
+static Mouse MouseInput;
+
+static Sound GameSound;
+static AudioMixer GameMixer;
+static Sound::Configuration SoundConfiguration;
+
+static bool GraphicsInitialized = false;
+static bool KeyboardInitialized = false;
+static bool JoystickInitialized = false;
+static bool MouseInitialized = false;
+static bool AudioInitialized = false;
+static bool AudioWorkerStarted = false;
+
+static unsigned char* BackBuffer = NULL;
+static int BackBufferPitch = ScreenWidth;
+
+static volatile sig_atomic_t Running = 1;
+
+//-----------------------------------------------------------------------------
+// Input state
+//-----------------------------------------------------------------------------
+
+struct GameInput
+{
+    int buttons;
+    int mouseDeltaX;
+    bool joystickLeft;
+    bool joystickRight;
+};
+
+static GameInput InputState;
+static bool JoystickButtons[4];
+static int MouseButtons = 0;
+
+//-----------------------------------------------------------------------------
+// Sprite definitions
+//-----------------------------------------------------------------------------
+
+struct SpriteDefinition
+{
+    unsigned char width;
+    unsigned char height;
+    unsigned char color;
+    unsigned char frames;
+    unsigned char rows[2][8];
+};
+
+static const SpriteDefinition Sprites[] =
+{
+    { 8,8,14,2, {
+        { 0x18,0x3C,0x7E,0xDB,0xFF,0x24,0x66,0x42 },
+        { 0x18,0x3C,0x7E,0xDB,0xFF,0x66,0x24,0x42 }
+    }},
+    { 8,8,12,2, {
+        { 0x66,0xFF,0xDB,0x7E,0x3C,0x24,0x66,0x42 },
+        { 0x66,0xDB,0xFF,0x7E,0x3C,0x66,0x24,0x42 }
+    }},
+    { 8,8,10,2, {
+        { 0x3C,0x7E,0xDB,0xFF,0xBD,0x24,0x66,0x42 },
+        { 0x3C,0x7E,0xDB,0xFF,0xBD,0x66,0x24,0x42 }
+    }},
+    { 8,8,9,2, {
+        { 0x18,0x3C,0x7E,0xDB,0xFF,0x18,0x3C,0x66 },
+        { 0x18,0x3C,0x7E,0xDB,0xFF,0x3C,0x18,0x66 }
+    }},
+    { 8,8,13,2, {
+        { 0x18,0x5A,0x3C,0xFF,0x7E,0x3C,0x66,0x42 },
+        { 0x18,0x3C,0x5A,0xFF,0x7E,0x66,0x3C,0x42 }
+    }},
+    { 8,8,11,2, {
+        { 0x18,0x3C,0x7E,0xDB,0xFF,0x5A,0x24,0x42 },
+        { 0x18,0x3C,0x7E,0xDB,0xFF,0x24,0x5A,0x42 }
+    }},
+    { 8,8,14,2, {
+        { 0x42,0x66,0x3C,0x7E,0xDB,0x7E,0x24,0x42 },
+        { 0x24,0x66,0x3C,0x7E,0xDB,0x7E,0x42,0x24 }
+    }},
+    { 8,8,15,2, {
+        { 0x18,0x5A,0x3C,0xFF,0x3C,0x5A,0x18,0x00 },
+        { 0x24,0x5A,0x3C,0xFF,0x3C,0x5A,0x24,0x00 }
+    }},
+    { 8,8,13,2, {
+        { 0x18,0x3C,0x7E,0xFF,0xDB,0x5A,0x24,0x42 },
+        { 0x18,0x3C,0x7E,0xFF,0xDB,0x24,0x5A,0x42 }
+    }}
+};
+
+static const unsigned char PlayerSprite[8] =
+{
+    0x18,0x3C,0x7E,0xFF,0xDB,0x18,0x3C,0x66
+};
+
+//-----------------------------------------------------------------------------
+// Objects
+//-----------------------------------------------------------------------------
+
+struct Player
+{
+    int x;
+    int y;
+    int lives;
+    int speed;
+    int fireCooldown;
+    int invulnerability;
+    int captured;
+    int dual;
+};
+
+struct Enemy
+{
+    int type;
+    int state;
+    int x;
+    int y;
+    int targetX;
+    int targetY;
+    int homeX;
+    int homeY;
+    int vx;
+    int vy;
+    int hp;
+    int timer;
+    int phase;
+    int frame;
+    int score;
+    bool alive;
+};
+
+struct Projectile
+{
+    int x;
+    int y;
+    int vx;
+    int vy;
+    bool active;
+};
+
+struct Star
+{
+    int x;
+    int y;
+    int speed;
+    unsigned char color;
+};
+
+struct Game
+{
+    int state;
+    int level;
+    int score;
+    int highScore;
+    int credits;
+    int bonus;
+    int bonusPerfect;
+    int stateTimer;
+    int frame;
+    int enemiesRemaining;
+    int enemiesDestroyed;
+    int attackTimer;
+    int attackLimit;
+    int enemySpeed;
+    int enemyShotSpeed;
+    int maxAttackers;
+    int bossFrequency;
+    int pause;
+    int attractTimer;
+    int victoryTimer;
+    int nextLifeScore;
+};
+
+static Player PlayerShip;
+static Enemy Enemies[MaxEnemies];
+static Projectile PlayerShots[MaxPlayerShots];
+static Projectile EnemyShots[MaxEnemyShots];
+static Star Stars[MaxStars];
+static Game GameState;
+
+//-----------------------------------------------------------------------------
+// Swirl path
+//
+// These tables describe a small circular path. The enemy's centre continues
+// downward while the sprite moves around that centre. No player coordinates
+// are used when calculating enemy movement.
+//-----------------------------------------------------------------------------
+
+static const signed char SwirlX[32] =
+{
+    0,2,4,5,6,5,4,2,0,-2,-4,-5,-6,-5,-4,-2,
+    0,2,4,5,6,5,4,2,0,-2,-4,-5,-6,-5,-4,-2
+};
+
+static const signed char SwirlY[32] =
+{
+    -6,-5,-4,-2,0,2,4,5,6,5,4,2,0,-2,-4,-5,
+    -6,-5,-4,-2,0,2,4,5,6,5,4,2,0,-2,-4,-5
+};
+
+//-----------------------------------------------------------------------------
+// Time
+//-----------------------------------------------------------------------------
+
+static unsigned long long GetMicroseconds()
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (unsigned long long)tv.tv_sec * 1000000ULL +
+           (unsigned long long)tv.tv_usec;
+}
+
+//-----------------------------------------------------------------------------
+// Palette
+//-----------------------------------------------------------------------------
+
+static void InitializePalette()
+{
+    unsigned char palette[768];
+    memset(palette, 0, sizeof(palette));
+
+    palette[1*3+2] = 12;
+    palette[2*3+2] = 24;
+    palette[3*3+2] = 36;
+    palette[4*3+2] = 48;
+    palette[5*3+1] = 32;
+    palette[5*3+2] = 63;
+    palette[6*3+1] = 48;
+    palette[6*3+2] = 63;
+    palette[7*3+0] = 32;
+    palette[7*3+1] = 32;
+    palette[7*3+2] = 63;
+
+    palette[8*3+0] = 63;
+    palette[8*3+1] = 63;
+    palette[8*3+2] = 63;
+
+    palette[9*3+0] = 63;
+    palette[10*3+0] = 63;
+    palette[10*3+1] = 24;
+    palette[11*3+0] = 63;
+    palette[11*3+1] = 48;
+    palette[12*3+0] = 63;
+    palette[12*3+2] = 48;
+    palette[13*3+1] = 63;
+    palette[14*3+0] = 63;
+    palette[14*3+1] = 63;
+    palette[15*3+0] = 63;
+    palette[15*3+1] = 63;
+    palette[15*3+2] = 63;
+
+    Display.SetPalette(palette);
+}
+
+//-----------------------------------------------------------------------------
+// Drawing primitives
+//-----------------------------------------------------------------------------
+
+static void ClearScreen(unsigned char color)
+{
+    if (!BackBuffer)
+        return;
+
+    for (int y = 0; y < ScreenHeight; ++y)
+        memset(BackBuffer + y * BackBufferPitch, color, ScreenWidth);
+}
+
+static void PutPixel(int x, int y, unsigned char color)
+{
+    if (x < 0 || x >= ScreenWidth || y < 0 || y >= ScreenHeight)
+        return;
+
+    BackBuffer[y * BackBufferPitch + x] = color;
+}
+
+static void DrawRectangle(int x, int y, int width, int height, unsigned char color)
+{
+    if (x >= ScreenWidth || y >= ScreenHeight ||
+        x + width <= 0 || y + height <= 0)
+        return;
+
+    if (x < 0)
+    {
+        width += x;
+        x = 0;
+    }
+
+    if (y < 0)
+    {
+        height += y;
+        y = 0;
+    }
+
+    if (x + width > ScreenWidth)
+        width = ScreenWidth - x;
+
+    if (y + height > ScreenHeight)
+        height = ScreenHeight - y;
+
+    if (width <= 0 || height <= 0)
+        return;
+
+    for (int row = 0; row < height; ++row)
+        memset(BackBuffer + (y + row) * BackBufferPitch + x, color, width);
+}
+
+static void DrawSprite(int x, int y, int type, int frame)
+{
+    if (type < 0 || type >= 9)
+        return;
+
+    const SpriteDefinition* sprite = &Sprites[type];
+    const unsigned char* rows = sprite->rows[frame & 1];
+
+    for (int row = 0; row < sprite->height; ++row)
+    {
+        unsigned char bits = rows[row];
+
+        for (int col = 0; col < sprite->width; ++col)
+        {
+            if (bits & (0x80 >> col))
+                PutPixel(x + col, y + row, sprite->color);
+        }
+    }
+}
+
+static void DrawPlayer(int x, int y)
+{
+    for (int row = 0; row < 8; ++row)
+    {
+        unsigned char bits = PlayerSprite[row];
+
+        for (int col = 0; col < 8; ++col)
+        {
+            if (bits & (0x80 >> col))
+                PutPixel(x + col, y + row, 6);
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Tiny 5x7 font
+//-----------------------------------------------------------------------------
+
+static const unsigned char Font[][5] =
+{
+    {0x3E,0x51,0x49,0x45,0x3E},
+    {0x00,0x42,0x7F,0x40,0x00},
+    {0x42,0x61,0x51,0x49,0x46},
+    {0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10},
+    {0x27,0x45,0x45,0x45,0x39},
+    {0x3C,0x4A,0x49,0x49,0x30},
+    {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36},
+    {0x06,0x49,0x49,0x29,0x1E}
+};
+
+static void GetCharacter(char c, unsigned char* output)
+{
+    memset(output, 0, 5);
+
+    if (c >= '0' && c <= '9')
+    {
+        memcpy(output, Font[c - '0'], 5);
+        return;
+    }
+
+    switch (c)
+    {
+        case 'A': { unsigned char p[5]={0x7E,0x11,0x11,0x11,0x7E}; memcpy(output,p,5); break; }
+        case 'B': { unsigned char p[5]={0x7F,0x49,0x49,0x49,0x36}; memcpy(output,p,5); break; }
+        case 'C': { unsigned char p[5]={0x3E,0x41,0x41,0x41,0x22}; memcpy(output,p,5); break; }
+        case 'D': { unsigned char p[5]={0x7F,0x41,0x41,0x22,0x1C}; memcpy(output,p,5); break; }
+        case 'E': { unsigned char p[5]={0x7F,0x49,0x49,0x49,0x41}; memcpy(output,p,5); break; }
+        case 'F': { unsigned char p[5]={0x7F,0x09,0x09,0x09,0x01}; memcpy(output,p,5); break; }
+        case 'G': { unsigned char p[5]={0x3E,0x41,0x49,0x49,0x7A}; memcpy(output,p,5); break; }
+        case 'H': { unsigned char p[5]={0x7F,0x08,0x08,0x08,0x7F}; memcpy(output,p,5); break; }
+        case 'I': { unsigned char p[5]={0x00,0x41,0x7F,0x41,0x00}; memcpy(output,p,5); break; }
+        case 'J': { unsigned char p[5]={0x20,0x40,0x41,0x3F,0x01}; memcpy(output,p,5); break; }
+        case 'K': { unsigned char p[5]={0x7F,0x08,0x14,0x22,0x41}; memcpy(output,p,5); break; }
+        case 'L': { unsigned char p[5]={0x7F,0x40,0x40,0x40,0x40}; memcpy(output,p,5); break; }
+        case 'M': { unsigned char p[5]={0x7F,0x02,0x0C,0x02,0x7F}; memcpy(output,p,5); break; }
+        case 'N': { unsigned char p[5]={0x7F,0x04,0x08,0x10,0x7F}; memcpy(output,p,5); break; }
+        case 'O': { unsigned char p[5]={0x3E,0x41,0x41,0x41,0x3E}; memcpy(output,p,5); break; }
+        case 'P': { unsigned char p[5]={0x7F,0x09,0x09,0x09,0x06}; memcpy(output,p,5); break; }
+        case 'Q': { unsigned char p[5]={0x3E,0x41,0x51,0x21,0x5E}; memcpy(output,p,5); break; }
+        case 'R': { unsigned char p[5]={0x7F,0x09,0x19,0x29,0x46}; memcpy(output,p,5); break; }
+        case 'S': { unsigned char p[5]={0x46,0x49,0x49,0x49,0x31}; memcpy(output,p,5); break; }
+        case 'T': { unsigned char p[5]={0x01,0x01,0x7F,0x01,0x01}; memcpy(output,p,5); break; }
+        case 'U': { unsigned char p[5]={0x3F,0x40,0x40,0x40,0x3F}; memcpy(output,p,5); break; }
+        case 'V': { unsigned char p[5]={0x1F,0x20,0x40,0x20,0x1F}; memcpy(output,p,5); break; }
+        case 'W': { unsigned char p[5]={0x3F,0x40,0x30,0x40,0x3F}; memcpy(output,p,5); break; }
+        case 'X': { unsigned char p[5]={0x63,0x14,0x08,0x14,0x63}; memcpy(output,p,5); break; }
+        case 'Y': { unsigned char p[5]={0x07,0x08,0x70,0x08,0x07}; memcpy(output,p,5); break; }
+        case 'Z': { unsigned char p[5]={0x61,0x51,0x49,0x45,0x43}; memcpy(output,p,5); break; }
+        case ':': { unsigned char p[5]={0x00,0x36,0x36,0x00,0x00}; memcpy(output,p,5); break; }
+        case '-': { unsigned char p[5]={0x08,0x08,0x08,0x08,0x08}; memcpy(output,p,5); break; }
+        case '.': { unsigned char p[5]={0x00,0x60,0x60,0x00,0x00}; memcpy(output,p,5); break; }
+        case '/': { unsigned char p[5]={0x20,0x10,0x08,0x04,0x02}; memcpy(output,p,5); break; }
+        case '!': { unsigned char p[5]={0x00,0x00,0x5F,0x00,0x00}; memcpy(output,p,5); break; }
+        case '?': { unsigned char p[5]={0x02,0x01,0x51,0x09,0x06}; memcpy(output,p,5); break; }
+        default: break;
+    }
+}
+
+static void DrawText(int x, int y, const char* text, unsigned char color)
+{
+    if (!text)
+        return;
+
+    while (*text)
+    {
+        unsigned char glyph[5];
+        GetCharacter(*text++, glyph);
+
+        for (int col = 0; col < 5; ++col)
+        {
+            for (int row = 0; row < 7; ++row)
+            {
+                if (glyph[col] & (1 << row))
+                    PutPixel(x + col, y + row, color);
+            }
+        }
+
+        x += 6;
+    }
+}
+
+static void DrawCenteredText(int y, const char* text, unsigned char color)
+{
+    DrawText((ScreenWidth - (int)strlen(text) * 6) / 2, y, text, color);
+}
+
+static void DrawNumber(int x, int y, int value, unsigned char color)
+{
+    char text[16];
+    sprintf(text, "%d", value);
+    DrawText(x, y, text, color);
+}
+
+//-----------------------------------------------------------------------------
+// Audio
+//-----------------------------------------------------------------------------
+
+static void PlaySoundEffect(int durationFrames, float volume)
+{
+    if (!AudioInitialized)
+        return;
+
+    unsigned long long frame = GameMixer.GetMixedFramePosition() + 128;
+    GameMixer.ScheduleNoiseHit(frame, 3, durationFrames, volume);
+}
+
+static void PlayPlayerShotSound()
+{
+    PlaySoundEffect(900, 0.18f);
+}
+
+static void PlayExplosionSound()
+{
+    PlaySoundEffect(5000, 0.35f);
+}
+
+static void PlayPlayerDeathSound()
+{
+    PlaySoundEffect(12000, 0.45f);
+}
+
+static void PlayCoinSound()
+{
+    if (!AudioInitialized)
+        return;
+
+    unsigned long long frame = GameMixer.GetMixedFramePosition() + 128;
+    GameMixer.ScheduleOscillator(frame, 0, 880.0f, 0.20f);
+}
+
+static void PlayBonusSound()
+{
+    if (!AudioInitialized)
+        return;
+
+    unsigned long long frame = GameMixer.GetMixedFramePosition() + 128;
+    GameMixer.ScheduleOscillator(frame, 0, 1320.0f, 0.25f);
+}
+
+static void UpdateMusic()
+{
+    if (!AudioInitialized || GameState.frame % 12 != 0)
+        return;
+
+    static const int Notes[16] =
+    {
+        440,523,659,523,392,440,523,659,
+        587,523,440,392,349,392,440,523
+    };
+
+    int index = (GameState.frame / 12) & 15;
+    float frequency = (float)Notes[index];
+
+    if (GameState.state == StateMenu || GameState.state == StateAttract)
+        frequency *= 0.75f;
+
+    unsigned long long frame = GameMixer.GetMixedFramePosition() + 128;
+    GameMixer.ScheduleOscillator(frame, 0, frequency, 0.12f);
+}
+
+static bool InitializeAudio()
+{
+    if (!GameSound.Initialize(SoundConfiguration))
+        return false;
+
+    if (!GameMixer.Initialize(GameSound.GetSampleRate(),
+                              SoundConfiguration.Channels))
+    {
+        GameSound.Shutdown();
+        return false;
+    }
+
+    GameMixer.Attach(GameSound);
+    GameSound.StartWorker();
+    AudioWorkerStarted = true;
+
+    if (GameSound.WorkerFailed())
+    {
+        GameSound.Shutdown();
+        AudioWorkerStarted = false;
+        return false;
+    }
+
+    GameMixer.Play();
+    AudioInitialized = true;
+    return true;
+}
+
+static void ShutdownAudio()
+{
+    if (AudioWorkerStarted)
+    {
+        GameSound.Shutdown();
+        AudioWorkerStarted = false;
+    }
+
+    AudioInitialized = false;
+}
+
+//-----------------------------------------------------------------------------
+// Input
+//-----------------------------------------------------------------------------
+
+static void ProcessInput()
+{
+    InputState.buttons = 0;
+    InputState.mouseDeltaX = 0;
+
+    if (KeyboardInitialized)
+    {
+        KeyboardInput.Update();
+
+        if (KeyboardInput.IsConsoleActive())
+        {
+            if (KeyboardInput.IsDown(Keyboard::KeyLeft))
+                InputState.buttons |= InputLeft;
+
+            if (KeyboardInput.IsDown(Keyboard::KeyRight))
+                InputState.buttons |= InputRight;
+
+            if (KeyboardInput.IsDown(Keyboard::KeySpace) ||
+                KeyboardInput.IsDown(Keyboard::KeyLeftCtrl) ||
+                KeyboardInput.IsDown(Keyboard::KeyRightCtrl))
+                InputState.buttons |= InputFire;
+
+            if (KeyboardInput.WasPressed(Keyboard::KeyC))
+                InputState.buttons |= InputCoin;
+
+            if (KeyboardInput.WasPressed(Keyboard::KeyEnter))
+                InputState.buttons |= InputStart;
+
+            if (KeyboardInput.WasPressed(Keyboard::KeyEscape))
+                InputState.buttons |= InputQuit;
+
+            if (KeyboardInput.WasPressed(Keyboard::KeyP))
+                InputState.buttons |= InputPause;
+        }
+    }
+
+    if (JoystickInitialized)
+    {
+        JoystickInput.Update();
+
+        if (JoystickInput.WasDirectionPressed(Joystick::DirectionLeft))
+            InputState.joystickLeft = true;
+
+        if (JoystickInput.WasDirectionReleased(Joystick::DirectionLeft))
+            InputState.joystickLeft = false;
+
+        if (JoystickInput.WasDirectionPressed(Joystick::DirectionRight))
+            InputState.joystickRight = true;
+
+        if (JoystickInput.WasDirectionReleased(Joystick::DirectionRight))
+            InputState.joystickRight = false;
+
+        for (int button = 0; button < 4; ++button)
+        {
+            if (JoystickInput.WasButtonPressed(button))
+                JoystickButtons[button] = true;
+
+            if (JoystickInput.WasButtonReleased(button))
+                JoystickButtons[button] = false;
+        }
+
+        if (InputState.joystickLeft)
+            InputState.buttons |= InputLeft;
+
+        if (InputState.joystickRight)
+            InputState.buttons |= InputRight;
+
+        if (JoystickButtons[0])
+            InputState.buttons |= InputFire;
+
+        if (JoystickInput.WasButtonPressed(1))
+            InputState.buttons |= InputCoin;
+
+        if (JoystickInput.WasButtonPressed(2))
+            InputState.buttons |= InputStart;
+
+        if (JoystickInput.WasButtonPressed(3))
+            InputState.buttons |= InputPause;
+    }
+
+    if (MouseInitialized)
+    {
+        MouseInput.Update();
+        InputState.mouseDeltaX = MouseInput.GetDeltaX();
+
+        int buttons = 0;
+
+        if (MouseInput.IsDown(Mouse::ButtonLeft))
+            buttons |= 1;
+
+        if (MouseInput.IsDown(Mouse::ButtonRight))
+            buttons |= 2;
+
+        if (MouseInput.IsDown(Mouse::ButtonMiddle))
+            buttons |= 4;
+
+        if ((buttons & 1) && !(MouseButtons & 1))
+            InputState.buttons |= InputFire;
+
+        if ((buttons & 2) && !(MouseButtons & 2))
+            InputState.buttons |= InputStart;
+
+        if ((buttons & 4) && !(MouseButtons & 4))
+            InputState.buttons |= InputCoin;
+
+        MouseButtons = buttons;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Stars
+//-----------------------------------------------------------------------------
+
+static void InitializeStars()
+{
+    for (int i = 0; i < MaxStars; ++i)
+    {
+        Stars[i].x = rand() % ScreenWidth;
+        Stars[i].y = rand() % ScreenHeight;
+        Stars[i].speed = 1 + rand() % 3;
+        Stars[i].color = (unsigned char)(1 + rand() % 5);
+    }
+}
+
+static void UpdateStars()
+{
+    for (int i = 0; i < MaxStars; ++i)
+    {
+        Stars[i].y += Stars[i].speed;
+
+        if (Stars[i].y >= ScreenHeight)
+        {
+            Stars[i].y = 0;
+            Stars[i].x = rand() % ScreenWidth;
+        }
+
+        PutPixel(Stars[i].x, Stars[i].y, Stars[i].color);
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Player and game initialization
+//-----------------------------------------------------------------------------
+
+static void ClearProjectiles()
+{
+    memset(PlayerShots, 0, sizeof(PlayerShots));
+    memset(EnemyShots, 0, sizeof(EnemyShots));
+}
+
+static void ResetPlayer()
+{
+    PlayerShip.x = PlayerStartX * FixedOne;
+    PlayerShip.y = PlayerStartY;
+    PlayerShip.speed = 3;
+    PlayerShip.fireCooldown = 0;
+    PlayerShip.invulnerability = 120;
+    PlayerShip.captured = 0;
+    PlayerShip.dual = 0;
+}
+
+static void ResetEnemies()
+{
+    memset(Enemies, 0, sizeof(Enemies));
+    ClearProjectiles();
+
+    GameState.enemiesRemaining = 0;
+    GameState.enemiesDestroyed = 0;
+    GameState.attackTimer = 0;
+}
+
+static void ConfigureDifficulty()
+{
+    int level = GameState.level;
+
+    GameState.enemySpeed = 1 + level / 20;
+    if (GameState.enemySpeed > 5)
+        GameState.enemySpeed = 5;
+
+    GameState.enemyShotSpeed = 2 + level / 32;
+    if (GameState.enemyShotSpeed > 5)
+        GameState.enemyShotSpeed = 5;
+
+    GameState.maxAttackers = 1 + level / 12;
+    if (GameState.maxAttackers > 5)
+        GameState.maxAttackers = 5;
+
+    GameState.attackLimit = 150 - level * 2;
+    if (GameState.attackLimit < 35)
+        GameState.attackLimit = 35;
+
+    GameState.bossFrequency = 8 - level / 32;
+    if (GameState.bossFrequency < 3)
+        GameState.bossFrequency = 3;
+}
+
+static void InitializeGame()
+{
+    GameState.level = 1;
+    GameState.score = 0;
+    GameState.bonus = 0;
+    GameState.bonusPerfect = 0;
+    GameState.stateTimer = 0;
+    GameState.frame = 0;
+    GameState.pause = 0;
+    GameState.victoryTimer = 0;
+    GameState.nextLifeScore = 20000;
+
+    PlayerShip.lives = 3;
+    ResetPlayer();
+    ResetEnemies();
+    ConfigureDifficulty();
+}
+
+static bool IsBonusLevel(int level)
+{
+    return level >= 3 && ((level - 3) % 4) == 0;
+}
+
+//-----------------------------------------------------------------------------
+// Enemy creation and formation
+//-----------------------------------------------------------------------------
+
+static void SpawnEnemy(int index, int type, int x, int y,
+                       int formationX, int formationY)
+{
+    if (index < 0 || index >= MaxEnemies)
+        return;
+
+    Enemy* enemy = &Enemies[index];
+    memset(enemy, 0, sizeof(Enemy));
+
+    enemy->type = type;
+    enemy->state = EnemyStateEntering;
+    enemy->x = x * FixedOne;
+    enemy->y = y * FixedOne;
+    enemy->targetX = formationX * FixedOne;
+    enemy->targetY = formationY * FixedOne;
+    enemy->homeX = formationX * FixedOne;
+    enemy->homeY = formationY * FixedOne;
+    enemy->hp = type == EnemyBoss ? 2 : 1;
+    enemy->alive = true;
+    enemy->score = type == EnemyBoss ? 400 :
+                   type == EnemyButterfly ? 160 : 80;
+    enemy->phase = (index * 7) & 31;
+
+    ++GameState.enemiesRemaining;
+}
+
+static void BuildFormation()
+{
+    ResetEnemies();
+    ConfigureDifficulty();
+
+    int index = 0;
+
+    if (IsBonusLevel(GameState.level))
+    {
+        GameState.state = StateBonus;
+        GameState.bonus = 0;
+        GameState.bonusPerfect = 1;
+
+        for (int row = 0; row < 3; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                int type = EnemyDragonfly + ((col + row) % 3);
+                int x = 30 + col * 36;
+                int y = -30 - row * 20;
+
+                SpawnEnemy(index++, type, x, y, x, 40 + row * 18);
+                Enemies[index - 1].state = EnemyStateBonus;
+            }
+        }
+    }
+    else
+    {
+        GameState.state = StatePlaying;
+
+        for (int row = 0; row < 5; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                int type;
+
+                if (row == 0 && col >= 2 && col <= 5)
+                    type = EnemyBoss;
+                else if (row <= 1)
+                    type = EnemyButterfly;
+                else
+                    type = EnemyBee;
+
+                if (GameState.level >= 5 && row == 2 && col == 0)
+                    type = EnemyScorpion;
+
+                if (GameState.level >= 8 && row == 2 && col == 7)
+                    type = EnemyBosconian;
+
+                if (GameState.level >= 12 && row == 3 && col == 0)
+                    type = EnemyGalaxian;
+
+                int x = 36 + col * 35;
+                int y = 35 + row * 17;
+
+                SpawnEnemy(index++, type, x, -20 - row * 12, x, y);
+            }
+        }
+    }
+
+    GameState.stateTimer = 0;
+}
+
+//-----------------------------------------------------------------------------
+// Scoring
+//-----------------------------------------------------------------------------
+
+static void AddScore(int score)
+{
+    GameState.score += score;
+
+    if (GameState.score > GameState.highScore)
+        GameState.highScore = GameState.score;
+
+    while (GameState.score >= GameState.nextLifeScore)
+    {
+        ++PlayerShip.lives;
+        GameState.nextLifeScore += 50000;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Projectile creation
+//-----------------------------------------------------------------------------
+
+static void FirePlayerShot(int x, int y)
+{
+    for (int i = 0; i < MaxPlayerShots; ++i)
+    {
+        if (PlayerShots[i].active)
+            continue;
+
+        PlayerShots[i].x = x;
+        PlayerShots[i].y = y;
+        PlayerShots[i].vx = 0;
+        PlayerShots[i].vy = -5;
+        PlayerShots[i].active = true;
+        PlayPlayerShotSound();
+        return;
+    }
+}
+
+static void FireEnemyShot(int x, int y, int vx, int vy)
+{
+    for (int i = 0; i < MaxEnemyShots; ++i)
+    {
+        if (EnemyShots[i].active)
+            continue;
+
+        EnemyShots[i].x = x;
+        EnemyShots[i].y = y;
+        EnemyShots[i].vx = vx;
+        EnemyShots[i].vy = vy;
+        EnemyShots[i].active = true;
+        return;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Enemy attacks
+//-----------------------------------------------------------------------------
+
+static int GetActiveAttackers()
+{
+    int count = 0;
+
+    for (int i = 0; i < MaxEnemies; ++i)
+    {
+        if (Enemies[i].alive &&
+            Enemies[i].state == EnemyStateDiving)
+            ++count;
+    }
+
+    return count;
+}
+
+static void StartEnemyAttack()
+{
+    if (GetActiveAttackers() >= GameState.maxAttackers)
+        return;
+
+    int available[MaxEnemies];
+    int count = 0;
+
+    for (int i = 0; i < MaxEnemies; ++i)
+    {
+        if (Enemies[i].alive &&
+            Enemies[i].state == EnemyStateFormation)
+            available[count++] = i;
+    }
+
+    if (!count)
+        return;
+
+    Enemy* enemy = &Enemies[available[rand() % count]];
+
+    enemy->state = EnemyStateDiving;
+    enemy->timer = 0;
+    enemy->vy = GameState.enemySpeed + 2;
+    enemy->phase = rand() & 31;
+}
+
+//-----------------------------------------------------------------------------
+// Enemy movement
+//-----------------------------------------------------------------------------
+
+static void WrapEnemyAtBottom(Enemy* enemy)
+{
+    int y = enemy->y / FixedOne;
+
+    if (y <= ScreenHeight + 8)
+        return;
+
+    // Re-enter above the screen. Keep the same horizontal path and phase.
+    enemy->y = -12 * FixedOne;
+    enemy->timer = 0;
+    enemy->phase = (enemy->phase + 11) & 31;
+}
+
+static void UpdateEnemy(Enemy* enemy)
+{
+    if (!enemy->alive)
+        return;
+
+    ++enemy->frame;
+    ++enemy->timer;
+
+    int x = enemy->x / FixedOne;
+    int y = enemy->y / FixedOne;
+
+    if (enemy->state == EnemyStateEntering)
+    {
+        int dx = enemy->targetX - enemy->x;
+        int dy = enemy->targetY - enemy->y;
+
+        enemy->x += dx / 16;
+        enemy->y += dy / 16;
+
+        if (abs(dx) < FixedOne && abs(dy) < FixedOne)
+        {
+            enemy->x = enemy->targetX;
+            enemy->y = enemy->targetY;
+            enemy->state = EnemyStateFormation;
+            enemy->timer = 0;
+        }
+    }
+    else if (enemy->state == EnemyStateFormation)
+    {
+        int offset = SwirlX[(GameState.frame / 5 + enemy->phase) & 31];
+
+        enemy->x = enemy->homeX + offset * FixedOne / 2;
+
+        if (enemy->timer > GameState.attackLimit &&
+            (rand() % 100) < 2 &&
+            GetActiveAttackers() < GameState.maxAttackers)
+        {
+            enemy->state = EnemyStateDiving;
+            enemy->timer = 0;
+            enemy->vy = GameState.enemySpeed + 2;
+            enemy->phase = (enemy->phase + GameState.frame) & 31;
+        }
+    }
+    else if (enemy->state == EnemyStateDiving)
+    {
+        // The enemy follows a circular path while its centre descends.
+        // It does not calculate or follow the player's position.
+        int phase = (enemy->timer / 2 + enemy->phase) & 31;
+        int horizontalRadius = enemy->type == EnemyBoss ? 9 : 6;
+        int verticalRadius = enemy->type == EnemyBoss ? 6 : 4;
+
+        enemy->x = enemy->homeX +
+                   SwirlX[phase] * horizontalRadius * FixedOne / 6;
+
+        enemy->y += enemy->vy * FixedOne / 2;
+        enemy->y += SwirlY[phase] * verticalRadius * FixedOne / 12;
+
+        // Shots are aimed down the screen, never at the player's position.
+        if (enemy->timer % 42 == 0)
+        {
+            int shotPhase = (phase + enemy->type * 3) & 31;
+            int shotVx = SwirlX[shotPhase] / 3;
+
+            FireEnemyShot(x + 4, y + 8, shotVx,
+                          GameState.enemyShotSpeed);
+        }
+
+        if (enemy->type == EnemyBoss &&
+            enemy->timer % 90 == 0)
+        {
+            // Boss beam is a fixed vertical hazard, not a tracking attack.
+            DrawRectangle(x + 2, y + 8, 4, 30, 12);
+
+            if (!PlayerShip.captured &&
+                !PlayerShip.invulnerability &&
+                PlayerShip.x / FixedOne >= x - 2 &&
+                PlayerShip.x / FixedOne <= x + 8 &&
+                PlayerShip.y > y + 8 &&
+                PlayerShip.y < y + 38)
+            {
+                PlayerShip.captured = 120;
+            }
+        }
+
+        WrapEnemyAtBottom(enemy);
+    }
+    else if (enemy->state == EnemyStateReturning)
+    {
+        // Retained as a safe fallback for any enemy placed in this state.
+        int dx = enemy->homeX - enemy->x;
+        int dy = enemy->homeY - enemy->y;
+
+        enemy->x += dx / 20;
+        enemy->y += dy / 20;
+
+        if (abs(dx) < FixedOne && abs(dy) < FixedOne)
+        {
+            enemy->x = enemy->homeX;
+            enemy->y = enemy->homeY;
+            enemy->state = EnemyStateFormation;
+            enemy->timer = 0;
+        }
+    }
+    else if (enemy->state == EnemyStateBonus)
+    {
+        // Bonus enemies fly a fixed, non-attacking path.
+        int phase = (GameState.frame / 4 + enemy->phase) & 63;
+        int offset = phase < 32 ? phase : 63 - phase;
+
+        enemy->x = enemy->homeX + (offset - 16) * FixedOne / 2;
+        enemy->y += FixedOne / 2;
+
+        // Bonus-stage targets make one pass; missed targets count against
+        // the perfect-bonus award.
+        if (enemy->y / FixedOne > ScreenHeight + 10)
+        {
+            enemy->alive = false;
+
+            if (GameState.enemiesRemaining > 0)
+                --GameState.enemiesRemaining;
+
+            GameState.bonusPerfect = 0;
+        }
+    }
+
+    DrawSprite(enemy->x / FixedOne, enemy->y / FixedOne,
+               enemy->type, enemy->frame / 12);
+}
+
+static void UpdateEnemies()
+{
+    for (int i = 0; i < MaxEnemies; ++i)
+        UpdateEnemy(&Enemies[i]);
+
+    if (GameState.state == StatePlaying)
+    {
+        ++GameState.attackTimer;
+
+        if (GameState.attackTimer >= GameState.attackLimit)
+        {
+            GameState.attackTimer = 0;
+            StartEnemyAttack();
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Projectile updates and collision detection
+//-----------------------------------------------------------------------------
+
+static void UpdateProjectiles()
+{
+    for (int i = 0; i < MaxPlayerShots; ++i)
+    {
+        Projectile* shot = &PlayerShots[i];
+
+        if (!shot->active)
+            continue;
+
+        shot->x += shot->vx;
+        shot->y += shot->vy;
+
+        if (shot->y < 0)
+        {
+            shot->active = false;
+            continue;
+        }
+
+        DrawRectangle(shot->x, shot->y, 1, 5, 15);
+
+        for (int e = 0; e < MaxEnemies; ++e)
+        {
+            Enemy* enemy = &Enemies[e];
+
+            if (!enemy->alive)
+                continue;
+
+            int ex = enemy->x / FixedOne;
+            int ey = enemy->y / FixedOne;
+
+            if (shot->x >= ex - 1 && shot->x <= ex + 8 &&
+                shot->y >= ey - 1 && shot->y <= ey + 8)
+            {
+                shot->active = false;
+                --enemy->hp;
+
+                if (enemy->hp <= 0)
+                {
+                    enemy->alive = false;
+                    AddScore(enemy->score);
+                    ++GameState.enemiesDestroyed;
+
+                    if (GameState.enemiesRemaining > 0)
+                        --GameState.enemiesRemaining;
+
+                    PlayExplosionSound();
+                }
+
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < MaxEnemyShots; ++i)
+    {
+        Projectile* shot = &EnemyShots[i];
+
+        if (!shot->active)
+            continue;
+
+        shot->x += shot->vx;
+        shot->y += shot->vy;
+
+        if (shot->y >= ScreenHeight || shot->x < 0 ||
+            shot->x >= ScreenWidth || shot->y < 0)
+        {
+            shot->active = false;
+            continue;
+        }
+
+        DrawRectangle(shot->x, shot->y, 2, 3, 9);
+
+        int playerX = PlayerShip.x / FixedOne;
+
+        if (!PlayerShip.invulnerability &&
+            !PlayerShip.captured &&
+            shot->x >= playerX - 3 &&
+            shot->x <= playerX + 11 &&
+            shot->y >= PlayerShip.y - 2 &&
+            shot->y <= PlayerShip.y + 8)
+        {
+            shot->active = false;
+            --PlayerShip.lives;
+            PlayerShip.invulnerability = 120;
+            ClearProjectiles();
+            PlayPlayerDeathSound();
+
+            if (PlayerShip.lives <= 0)
+            {
+                GameState.state = StateGameOver;
+                GameState.stateTimer = 0;
+            }
+
+            break;
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Player
+//-----------------------------------------------------------------------------
+
+static void UpdatePlayer()
+{
+    if (PlayerShip.invulnerability > 0)
+        --PlayerShip.invulnerability;
+
+    if (PlayerShip.captured > 0)
+    {
+        --PlayerShip.captured;
+
+        if (PlayerShip.captured == 0)
+        {
+            PlayerShip.x = PlayerStartX * FixedOne;
+            PlayerShip.invulnerability = 120;
+        }
+
+        return;
+    }
+
+    int movement = 0;
+
+    if (InputState.buttons & InputLeft)
+        movement -= PlayerShip.speed;
+
+    if (InputState.buttons & InputRight)
+        movement += PlayerShip.speed;
+
+    movement += InputState.mouseDeltaX;
+
+    if (movement < -6)
+        movement = -6;
+
+    if (movement > 6)
+        movement = 6;
+
+    PlayerShip.x += movement * FixedOne;
+
+    if (PlayerShip.x < 8 * FixedOne)
+        PlayerShip.x = 8 * FixedOne;
+
+    if (PlayerShip.x > 304 * FixedOne)
+        PlayerShip.x = 304 * FixedOne;
+
+    if (PlayerShip.fireCooldown > 0)
+        --PlayerShip.fireCooldown;
+
+    if ((InputState.buttons & InputFire) && PlayerShip.fireCooldown == 0)
+    {
+        int x = PlayerShip.x / FixedOne;
+
+        FirePlayerShot(x + 3, PlayerShip.y);
+        FirePlayerShot(x + 6, PlayerShip.y);
+
+        if (PlayerShip.dual)
+        {
+            FirePlayerShot(x - 2, PlayerShip.y + 3);
+            FirePlayerShot(x + 11, PlayerShip.y + 3);
+        }
+
+        PlayerShip.fireCooldown = 10;
+    }
+
+    if (!PlayerShip.invulnerability || (GameState.frame & 4))
+        DrawPlayer(PlayerShip.x / FixedOne, PlayerShip.y);
+}
+
+//-----------------------------------------------------------------------------
+// Level progression
+//-----------------------------------------------------------------------------
+
+static void CompleteLevel()
+{
+    if (GameState.state == StateBonus)
+    {
+        if (GameState.bonusPerfect)
+            AddScore(10000);
+        else
+            AddScore(GameState.bonus * 500);
+
+        PlayBonusSound();
+
+        ++GameState.level;
+
+        if (GameState.level > GameMaxLevel)
+        {
+            GameState.state = StateVictory;
+            GameState.victoryTimer = 0;
+            return;
+        }
+
+        ConfigureDifficulty();
+        BuildFormation();
+        return;
+    }
+
+    if (GameState.level >= GameMaxLevel)
+    {
+        GameState.state = StateVictory;
+        GameState.victoryTimer = 0;
+        return;
+    }
+
+    ++GameState.level;
+    ConfigureDifficulty();
+    BuildFormation();
+}
+
+static void UpdateLevel()
+{
+    if (GameState.state != StatePlaying &&
+        GameState.state != StateBonus)
+        return;
+
+    if (GameState.stateTimer > 0)
+    {
+        --GameState.stateTimer;
+        return;
+    }
+
+    if (GameState.enemiesRemaining <= 0)
+    {
+        CompleteLevel();
+        return;
+    }
+
+    if (GameState.state == StateBonus)
+        GameState.bonus = GameState.enemiesDestroyed;
+}
+
+//-----------------------------------------------------------------------------
+// HUD and screens
+//-----------------------------------------------------------------------------
+
+static void DrawHUD()
+{
+    DrawText(4, 4, "SCORE", 15);
+    DrawNumber(42, 4, GameState.score, 15);
+
+    DrawText(140, 4, "HI", 14);
+    DrawNumber(158, 4, GameState.highScore, 14);
+
+    DrawText(260, 4, "LV", 15);
+    DrawNumber(278, 4, GameState.level, 15);
+
+    DrawText(4, 188, "SHIPS", 15);
+    DrawNumber(40, 188, PlayerShip.lives, 15);
+}
+
+static void DrawMenu()
+{
+    ClearScreen(0);
+    UpdateStars();
+
+    DrawCenteredText(32, "GALAGA", 14);
+    DrawCenteredText(48, "486 ARCADE EDITION", 15);
+
+    DrawSprite(92, 77, EnemyBee, GameState.frame / 20);
+    DrawSprite(156, 77, EnemyButterfly, GameState.frame / 20);
+    DrawSprite(220, 77, EnemyBoss, GameState.frame / 20);
+
+    if ((GameState.frame / 30) & 1)
+        DrawCenteredText(112, "INSERT COIN", 15);
+
+    DrawCenteredText(134, "ENTER - START", 7);
+    DrawCenteredText(146, "C - INSERT COIN", 7);
+    DrawCenteredText(162, "ARROWS / MOUSE / JOYSTICK", 7);
+
+    DrawText(4, 188, "CREDITS", 15);
+    DrawNumber(48, 188, GameState.credits, 15);
+
+    DrawText(226, 188, "HI", 14);
+    DrawNumber(244, 188, GameState.highScore, 14);
+}
+
+static void DrawAttract()
+{
+    ClearScreen(0);
+    UpdateStars();
+
+    DrawCenteredText(10, "GALAGA", 14);
+    DrawCenteredText(24, "DEMO", 15);
+
+    for (int i = 0; i < 12; ++i)
+    {
+        int x = 35 + (i % 6) * 48;
+        int y = 60 + (i / 6) * 20;
+        DrawSprite(x, y, i % 3, GameState.frame / 12);
+    }
+
+    int x = 156 + ((GameState.frame / 3) % 50) - 25;
+    DrawPlayer(x, 174);
+
+    if ((GameState.frame / 30) & 1)
+        DrawCenteredText(145, "INSERT COIN", 15);
+
+    DrawCenteredText(188, "PRESS C OR ENTER", 7);
+}
+
+static void DrawGameOver()
+{
+    ClearScreen(0);
+    UpdateStars();
+
+    DrawCenteredText(65, "GAME OVER", 9);
+    DrawCenteredText(88, "FINAL SCORE", 15);
+    DrawNumber(136, 102, GameState.score, 14);
+
+    if ((GameState.frame / 30) & 1)
+        DrawCenteredText(140, "ENTER TO CONTINUE", 15);
+}
+
+static void DrawVictory()
+{
+    ClearScreen(0);
+    UpdateStars();
+
+    DrawCenteredText(35, "CONGRATULATIONS", 14);
+    DrawCenteredText(55, "GALAGA CHAMPION", 15);
+
+    DrawSprite(156, 82, EnemyStarship, GameState.frame / 12);
+    DrawCenteredText(110, "ALL 255 LEVELS COMPLETE", 14);
+
+    DrawText(72, 140, "FINAL SCORE", 15);
+    DrawNumber(150, 140, GameState.score, 15);
+
+    DrawText(72, 154, "HIGH SCORE", 14);
+    DrawNumber(150, 154, GameState.highScore, 14);
+
+    if ((GameState.frame / 30) & 1)
+        DrawCenteredText(180, "ENTER TO RETURN", 15);
+}
+
+//-----------------------------------------------------------------------------
+// Attract mode
+//-----------------------------------------------------------------------------
+
+static void StartAttract()
+{
+    GameState.state = StateAttract;
+    GameState.attractTimer = 0;
+    ResetEnemies();
+
+    for (int i = 0; i < 12; ++i)
+    {
+        int x = 35 + (i % 6) * 48;
+        int y = 60 + (i / 6) * 20;
+
+        SpawnEnemy(i, i % 3, x, y, x, y);
+        Enemies[i].state = EnemyStateFormation;
+    }
+}
+
+static void UpdateAttract()
+{
+    ++GameState.attractTimer;
+
+    for (int i = 0; i < 12; ++i)
+    {
+        Enemy* enemy = &Enemies[i];
+
+        if (!enemy->alive)
+            continue;
+
+        int phase = (GameState.frame / 4 + i * 7) & 31;
+
+        enemy->x = enemy->homeX + SwirlX[phase] * FixedOne;
+        enemy->y = enemy->homeY + SwirlY[phase] * FixedOne / 2;
+        enemy->frame = GameState.frame / 10;
+
+        DrawSprite(enemy->x / FixedOne, enemy->y / FixedOne,
+                   enemy->type, enemy->frame);
+    }
+
+    if ((GameState.frame % 60) == 0)
+        FireEnemyShot(160, 80, 0, 2);
+
+    UpdateProjectiles();
+
+    if (GameState.attractTimer > 60 * 30)
+        StartAttract();
+}
+
+//-----------------------------------------------------------------------------
+// Game control
+//-----------------------------------------------------------------------------
+
+static void StartGame()
+{
+    if (GameState.credits > 0)
+        --GameState.credits;
+
+    InitializeGame();
+    BuildFormation();
+}
+
+static void UpdateGame()
+{
+    ++GameState.frame;
+
+    // Escape exits from every game state.
+    if (InputState.buttons & InputQuit)
+    {
+        Running = 0;
+        return;
+    }
+
+    if (GameState.state == StateMenu)
+    {
+        if (InputState.buttons & InputCoin)
+        {
+            if (GameState.credits < 99)
+                ++GameState.credits;
+
+            PlayCoinSound();
+        }
+
+        if ((InputState.buttons & InputStart) && GameState.credits > 0)
+        {
+            StartGame();
+            return;
+        }
+
+        if (GameState.frame % (FrameRate * 15) == 0)
+            StartAttract();
+
+        DrawMenu();
+        UpdateMusic();
+        return;
+    }
+
+    if (GameState.state == StateAttract)
+    {
+        if (InputState.buttons & InputCoin)
+        {
+            if (GameState.credits < 99)
+                ++GameState.credits;
+
+            PlayCoinSound();
+            GameState.state = StateMenu;
+            GameState.frame = 0;
+            return;
+        }
+
+        if (InputState.buttons & InputStart)
+        {
+            if (GameState.credits > 0)
+                StartGame();
+            else
+                GameState.state = StateMenu;
+
+            return;
+        }
+
+        DrawAttract();
+        UpdateAttract();
+        UpdateMusic();
+        return;
+    }
+
+    if (GameState.state == StateGameOver)
+    {
+        DrawGameOver();
+
+        if (InputState.buttons & InputStart)
+        {
+            GameState.state = StateMenu;
+            GameState.frame = 0;
+        }
+
+        UpdateMusic();
+        return;
+    }
+
+    if (GameState.state == StateVictory)
+    {
+        DrawVictory();
+        ++GameState.victoryTimer;
+
+        if ((InputState.buttons & InputStart) &&
+            GameState.victoryTimer > 60)
+        {
+            GameState.state = StateMenu;
+            GameState.frame = 0;
+        }
+
+        UpdateMusic();
+        return;
+    }
+
+    if (InputState.buttons & InputPause)
+        GameState.pause = !GameState.pause;
+
+    if (GameState.pause)
+    {
+        ClearScreen(0);
+        UpdateStars();
+        DrawCenteredText(90, "PAUSED", 15);
+        UpdateMusic();
+        return;
+    }
+
+    ClearScreen(0);
+    UpdateStars();
+
+    UpdatePlayer();
+    UpdateEnemies();
+    UpdateProjectiles();
+    UpdateLevel();
+
+    DrawHUD();
+    UpdateMusic();
+}
+
+//-----------------------------------------------------------------------------
+// Device initialization
+//-----------------------------------------------------------------------------
+
+static bool InitializeDevices()
+{
+    if (!Display.Initialize())
+        return false;
+
+    GraphicsInitialized = true;
+
+    BackBuffer = Display.GetBackBuffer();
+    BackBufferPitch = Display.GetBackBufferPitch();
+
+    if (!BackBuffer || BackBufferPitch < ScreenWidth)
+        return false;
+
+    Display.SetFrameRate(FrameRate);
+    InitializePalette();
+
+    KeyboardInitialized = KeyboardInput.Initialize();
+    JoystickInitialized = JoystickInput.Initialize();
+
+    if (JoystickInitialized)
+        JoystickInput.SetDeadZone(12000);
+
+    MouseInitialized = MouseInput.Initialize();
+
+    return KeyboardInitialized;
+}
+
+static void ShutdownDevices()
+{
+    if (MouseInitialized)
+    {
+        MouseInput.Shutdown();
+        MouseInitialized = false;
+    }
+
+    if (JoystickInitialized)
+    {
+        JoystickInput.Shutdown();
+        JoystickInitialized = false;
+    }
+
+    if (KeyboardInitialized)
+    {
+        KeyboardInput.Shutdown();
+        KeyboardInitialized = false;
+    }
+
+    if (GraphicsInitialized)
+    {
+        Display.Shutdown();
+        GraphicsInitialized = false;
+    }
+
+    BackBuffer = NULL;
+}
+
+static void SignalHandler(int signalNumber)
+{
+    (void)signalNumber;
+    Running = 0;
+}
+
+//-----------------------------------------------------------------------------
+// Main
+//-----------------------------------------------------------------------------
+
+int main(int argc, char** argv)
+{
+    (void)argc;
+    (void)argv;
+
+    signal(SIGINT, SignalHandler);
+    signal(SIGTERM, SignalHandler);
+
+    srand((unsigned int)GetMicroseconds());
+
+    memset(&GameState, 0, sizeof(GameState));
+    memset(&InputState, 0, sizeof(InputState));
+    memset(JoystickButtons, 0, sizeof(JoystickButtons));
+
+    GameState.state = StateMenu;
+    GameState.credits = 0;
+    GameState.highScore = 0;
+
+    if (!InitializeDevices())
+    {
+        ShutdownDevices();
+        return 1;
+    }
+
+    InitializeStars();
+    ResetPlayer();
+
+    // Audio is optional. The game continues silently if initialization fails.
+    InitializeAudio();
+
+    unsigned long long previousTime = GetMicroseconds();
+    unsigned long long accumulator = 0;
+    const unsigned long long frameTime = 1000000ULL / FrameRate;
+
+    while (Running)
+    {
+        unsigned long long currentTime = GetMicroseconds();
+        unsigned long long elapsed = currentTime - previousTime;
+
+        previousTime = currentTime;
+
+        if (elapsed > 250000ULL)
+            elapsed = 250000ULL;
+
+        accumulator += elapsed;
+
+        ProcessInput();
+
+        while (accumulator >= frameTime && Running)
+        {
+            UpdateGame();
+            accumulator -= frameTime;
+        }
+
+        if (!Display.Present())
+            break;
+
+        usleep(1000);
+    }
+
+    ShutdownAudio();
+    ShutdownDevices();
+
+    return 0;
+}

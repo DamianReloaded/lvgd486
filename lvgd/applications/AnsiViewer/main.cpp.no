@@ -1,0 +1,1577 @@
+#include "../../vgd/Display/DisplayMode13h.hpp"
+#include "../../vgd/Input/Keyboard.hpp"
+#include "../../vgd/Input/Mouse.hpp"
+#include "../../vgd/Util/Vector.hpp"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <limits.h>
+
+using namespace vgd;
+
+static volatile sig_atomic_t StopRequested = 0;
+
+static void HandleSignal(int signalNumber)
+{
+    (void)signalNumber;
+    StopRequested = 1;
+}
+
+static int ClampInt(int value, int minimum, int maximum)
+{
+    if (value < minimum) return minimum;
+    if (value > maximum) return maximum;
+    return value;
+}
+
+static uint16_t ReadLE16(const uint8_t* p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+struct AnsiCell
+{
+    uint8_t Character;
+    uint8_t Foreground;
+    uint8_t Background;
+    uint8_t Attributes;
+    uint8_t Written;
+};
+
+enum
+{
+    AttrBold = 1,
+    AttrBlink = 2,
+    AttrUnderline = 4,
+    AttrInverse = 8
+};
+
+struct SauceInfo
+{
+    int Width;
+    int Height;
+    int DataSize;
+    uint8_t Flags;
+
+    SauceInfo() : Width(0), Height(0), DataSize(0), Flags(0)
+    {
+    }
+};
+
+static bool StripSauce(Vector<uint8_t>& data, SauceInfo& sauce)
+{
+    int size = data.Size();
+
+    if (size < 128)
+    {
+        sauce.DataSize = size;
+        return false;
+    }
+
+    const uint8_t* record = data.Data() + size - 128;
+
+    if (memcmp(record, "SAUCE00", 7) != 0)
+    {
+        sauce.DataSize = size;
+        return false;
+    }
+
+    uint8_t dataType = record[94];
+    uint8_t fileType = record[95];
+    uint16_t width = ReadLE16(record + 96);
+    uint16_t height = ReadLE16(record + 98);
+    uint8_t comments = record[104];
+
+    int metadataSize = 128 + (comments ? 5 + comments * 64 : 0);
+    int dataEnd = size - metadataSize;
+
+    if (dataEnd < 0)
+    {
+        sauce.DataSize = size;
+        return false;
+    }
+
+    if (comments)
+    {
+        int commentStart = size - 128 - comments * 64 - 5;
+
+        if (commentStart < 0 ||
+            memcmp(data.Data() + commentStart, "COMNT", 5) != 0)
+        {
+            sauce.DataSize = size;
+            return false;
+        }
+    }
+
+    if (dataEnd > 0 && data[dataEnd - 1] == 0x1A)
+        --dataEnd;
+
+    sauce.DataSize = dataEnd;
+
+    if (dataType == 1 && (fileType == 0 || fileType == 1 ||
+                          fileType == 2 || fileType == 4 ||
+                          fileType == 5))
+    {
+        if (width > 0 && width <= 4096)
+            sauce.Width = width;
+
+        if (height > 0 && height <= 4096)
+            sauce.Height = height;
+    }
+
+    sauce.Flags = record[105];
+
+    return data.Resize(dataEnd);
+}
+
+class Psf1Font
+{
+public:
+    struct FontLevel
+    {
+        int Width;
+        int Height;
+        Vector<uint8_t> Glyphs;
+
+        FontLevel() : Width(0), Height(0)
+        {
+        }
+    };
+
+    Psf1Font() : m_Height(0), m_GlyphCount(0)
+    {
+    }
+
+    bool Load(const char* filename)
+    {
+        FILE* file = fopen(filename, "rb");
+
+        if (!file)
+            return false;
+
+        uint8_t header[4];
+
+        if (fread(header, 1, sizeof(header), file) != sizeof(header) ||
+            header[0] != 0x36 || header[1] != 0x04)
+        {
+            fclose(file);
+            return false;
+        }
+
+        m_GlyphCount = (header[2] & 1) ? 512 : 256;
+        m_Height = header[3];
+
+        if (m_Height <= 0)
+        {
+            fclose(file);
+            return false;
+        }
+
+        size_t sourceSize = (size_t)m_GlyphCount * m_Height;
+        Vector<uint8_t> source;
+
+        if (sourceSize > INT_MAX || !source.Resize((int)sourceSize))
+        {
+            fclose(file);
+            return false;
+        }
+
+        if (fread(source.Data(), 1, sourceSize, file) != sourceSize)
+        {
+            fclose(file);
+            return false;
+        }
+
+        fclose(file);
+
+        for (int scale = 1; scale <= 9; ++scale)
+        {
+            FontLevel level;
+
+            level.Width = 8 / scale;
+            level.Height = m_Height / scale;
+
+            if (level.Width < 1) level.Width = 1;
+            if (level.Height < 1) level.Height = 1;
+
+            size_t pixelsPerGlyph =
+                (size_t)level.Width * level.Height;
+
+            size_t glyphSize =
+                (size_t)m_GlyphCount * pixelsPerGlyph;
+
+            if (glyphSize > INT_MAX ||
+                !level.Glyphs.Resize((int)glyphSize))
+                return false;
+
+            uint8_t* destination = level.Glyphs.Data();
+
+            for (int glyph = 0; glyph < m_GlyphCount; ++glyph)
+            {
+                const uint8_t* sourceGlyph =
+                    source.Data() + (size_t)glyph * m_Height;
+
+                uint8_t* destinationGlyph =
+                    destination + (size_t)glyph * pixelsPerGlyph;
+
+                for (int y = 0; y < level.Height; ++y)
+                {
+                    int sourceY0 = y * m_Height / level.Height;
+                    int sourceY1 = (y + 1) * m_Height / level.Height;
+
+                    if (sourceY1 <= sourceY0)
+                        sourceY1 = sourceY0 + 1;
+
+                    if (sourceY1 > m_Height)
+                        sourceY1 = m_Height;
+
+                    for (int x = 0; x < level.Width; ++x)
+                    {
+                        int sourceX0 = x * 8 / level.Width;
+                        int sourceX1 = (x + 1) * 8 / level.Width;
+
+                        if (sourceX1 <= sourceX0)
+                            sourceX1 = sourceX0 + 1;
+
+                        if (sourceX1 > 8)
+                            sourceX1 = 8;
+
+                        int setPixels = 0;
+                        int totalPixels = 0;
+
+                        for (int sy = sourceY0; sy < sourceY1; ++sy)
+                        {
+                            uint8_t sourceRow = sourceGlyph[sy];
+
+                            for (int sx = sourceX0; sx < sourceX1; ++sx)
+                            {
+                                if (sourceRow & (0x80 >> sx))
+                                    ++setPixels;
+
+                                ++totalPixels;
+                            }
+                        }
+
+                        uint8_t coverage = totalPixels > 0
+                            ? (uint8_t)((setPixels * 255 +
+                                        totalPixels / 2) / totalPixels)
+                            : 0;
+
+                        destinationGlyph[y * level.Width + x] = coverage;
+                    }
+                }
+            }
+
+            if (!m_Levels.PushBack(static_cast<FontLevel&&>(level)))
+                return false;
+        }
+
+        return true;
+    }
+
+    int GetWidth(int scale) const
+    {
+        return m_Levels[scale - 1].Width;
+    }
+
+    int GetHeight(int scale) const
+    {
+        return m_Levels[scale - 1].Height;
+    }
+
+    const uint8_t* GetGlyph(uint8_t character, int scale) const
+    {
+        const FontLevel& level = m_Levels[scale - 1];
+
+        size_t glyphSize = (size_t)level.Width * level.Height;
+
+        return level.Glyphs.Data() +
+               (size_t)character * glyphSize;
+    }
+
+private:
+    int m_Height;
+    int m_GlyphCount;
+    Vector<FontLevel> m_Levels;
+};
+
+class AnsiScreen
+{
+public:
+    AnsiScreen(int width, int height) :
+        m_Width(ClampInt(width, 1, 4096)),
+        m_Height(ClampInt(height, 1, 4096)),
+        m_CursorX(0),
+        m_CursorY(0),
+        m_SavedX(0),
+        m_SavedY(0),
+        m_Foreground(7),
+        m_Background(0),
+        m_Attributes(0),
+        m_ScrollTop(0),
+        m_ScrollBottom(0),
+        m_HasScrollRegion(false),
+        m_WrapPending(false),
+        m_Valid(false)
+    {
+        m_ScrollBottom = m_Height - 1;
+
+        if (!m_Cells.Resize(m_Width * m_Height))
+            return;
+
+        for (int i = 0; i < m_Cells.Size(); ++i)
+            m_Cells[i] = BlankCell();
+
+        m_Valid = true;
+    }
+
+    bool IsValid() const { return m_Valid; }
+
+    int GetWidth() const { return m_Width; }
+    int GetHeight() const { return m_Height; }
+    int GetCursorX() const { return m_CursorX; }
+    int GetCursorY() const { return m_CursorY; }
+
+    const AnsiCell& GetCell(int x, int y) const
+    {
+        static const AnsiCell blank = { ' ', 7, 0, 0, 0 };
+
+        if (x < 0 || y < 0 || x >= m_Width || y >= m_Height)
+            return blank;
+
+        return m_Cells[y * m_Width + x];
+    }
+
+    int GetRowExtent(int y) const
+    {
+        if (y < 0 || y >= m_Height)
+            return 0;
+
+        for (int x = m_Width - 1; x >= 0; --x)
+        {
+            if (At(x, y).Written)
+                return x + 1;
+        }
+
+        return 0;
+    }
+
+    void Put(uint8_t character)
+    {
+        if (m_WrapPending)
+        {
+            m_CursorX = 0;
+            LineFeed();
+        }
+
+        if (!EnsureRows(m_CursorY + 1))
+            return;
+
+        AnsiCell& cell = At(m_CursorX, m_CursorY);
+
+        cell.Character = character;
+        cell.Foreground = m_Foreground;
+        cell.Background = m_Background;
+        cell.Attributes = m_Attributes;
+        cell.Written = 1;
+
+        if (m_CursorX == m_Width - 1)
+            m_WrapPending = true;
+        else
+            ++m_CursorX;
+    }
+
+    void CarriageReturn()
+    {
+        m_CursorX = 0;
+        m_WrapPending = false;
+    }
+
+    void LineFeed()
+    {
+        m_WrapPending = false;
+
+        if (m_HasScrollRegion && m_CursorY == m_ScrollBottom)
+        {
+            ScrollUp(1);
+            return;
+        }
+
+        if (m_CursorY < INT_MAX - 1)
+        {
+            ++m_CursorY;
+            EnsureRows(m_CursorY + 1);
+        }
+    }
+
+    void ReverseLineFeed()
+    {
+        m_WrapPending = false;
+
+        if (m_HasScrollRegion && m_CursorY == m_ScrollTop)
+        {
+            ScrollDown(1);
+            return;
+        }
+
+        if (m_CursorY > 0)
+            --m_CursorY;
+    }
+
+    void Backspace()
+    {
+        m_WrapPending = false;
+
+        if (m_CursorX > 0)
+            --m_CursorX;
+    }
+
+    void Tab()
+    {
+        m_WrapPending = false;
+        int next = ((m_CursorX / 8) + 1) * 8;
+
+        while (m_CursorX < next)
+            Put(' ');
+    }
+
+    void MoveCursor(int x, int y)
+    {
+        x = ClampInt(x, 0, m_Width - 1);
+        y = y < 0 ? 0 : y;
+
+        if (y >= INT_MAX - 1 || !EnsureRows(y + 1))
+            return;
+
+        m_CursorX = x;
+        m_CursorY = y;
+        m_WrapPending = false;
+    }
+
+    void MoveRelative(int dx, int dy)
+    {
+        long long x = (long long)m_CursorX + dx;
+        long long y = (long long)m_CursorY + dy;
+
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+
+        if (x >= m_Width) x = m_Width - 1;
+        if (y >= INT_MAX - 1) y = INT_MAX - 2;
+
+        MoveCursor((int)x, (int)y);
+    }
+
+    void SetForeground(int value) { m_Foreground = value & 15; }
+    void SetBackground(int value) { m_Background = value & 15; }
+
+    void SetAttribute(int attribute, bool enabled)
+    {
+        if (enabled)
+            m_Attributes |= attribute;
+        else
+            m_Attributes &= ~attribute;
+    }
+
+    void ResetAttributes()
+    {
+        m_Foreground = 7;
+        m_Background = 0;
+        m_Attributes = 0;
+    }
+
+    void SaveCursor()
+    {
+        m_SavedX = m_CursorX;
+        m_SavedY = m_CursorY;
+    }
+
+    void RestoreCursor()
+    {
+        MoveCursor(m_SavedX, m_SavedY);
+    }
+
+    void SetScrollRegion(int top, int bottom)
+    {
+        if (top < 0 || bottom <= top || bottom >= INT_MAX - 1)
+            return;
+
+        if (!EnsureRows(bottom + 1))
+            return;
+
+        m_ScrollTop = top;
+        m_ScrollBottom = bottom;
+        m_HasScrollRegion = true;
+        MoveCursor(0, top);
+    }
+
+    void ResetScrollRegion()
+    {
+        m_HasScrollRegion = false;
+        m_ScrollTop = 0;
+        m_ScrollBottom = m_Height - 1;
+        MoveCursor(0, 0);
+    }
+
+    void ScrollUp(int count)
+    {
+        if (count < 1) count = 1;
+
+        int top = m_HasScrollRegion ? m_ScrollTop : 0;
+        int bottom = m_HasScrollRegion ? m_ScrollBottom : m_Height - 1;
+
+        if (bottom >= m_Height) bottom = m_Height - 1;
+        if (top < 0 || top >= bottom) return;
+
+        if (count > bottom - top + 1)
+            count = bottom - top + 1;
+
+        for (int n = 0; n < count; ++n)
+        {
+            for (int y = top; y < bottom; ++y)
+                for (int x = 0; x < m_Width; ++x)
+                    At(x, y) = At(x, y + 1);
+
+            for (int x = 0; x < m_Width; ++x)
+                At(x, bottom) = BlankCell();
+        }
+    }
+
+    void ScrollDown(int count)
+    {
+        if (count < 1) count = 1;
+
+        int top = m_HasScrollRegion ? m_ScrollTop : 0;
+        int bottom = m_HasScrollRegion ? m_ScrollBottom : m_Height - 1;
+
+        if (bottom >= m_Height) bottom = m_Height - 1;
+        if (top < 0 || top >= bottom) return;
+
+        if (count > bottom - top + 1)
+            count = bottom - top + 1;
+
+        for (int n = 0; n < count; ++n)
+        {
+            for (int y = bottom; y > top; --y)
+                for (int x = 0; x < m_Width; ++x)
+                    At(x, y) = At(x, y - 1);
+
+            for (int x = 0; x < m_Width; ++x)
+                At(x, top) = BlankCell();
+        }
+    }
+
+    void EraseLine(int mode)
+    {
+        if (!EnsureRows(m_CursorY + 1))
+            return;
+
+        int start = mode == 1 || mode == 2 ? 0 : m_CursorX;
+        int end = mode == 0 || mode == 2 ? m_Width - 1 : m_CursorX;
+
+        for (int x = start; x <= end; ++x)
+            At(x, m_CursorY) = BlankCell();
+    }
+
+    void EraseCharacters(int count)
+    {
+        if (count < 1) count = 1;
+
+        int end = m_CursorX + count;
+        if (end > m_Width) end = m_Width;
+
+        for (int x = m_CursorX; x < end; ++x)
+            At(x, m_CursorY) = BlankCell();
+    }
+
+    void EraseDisplay(int mode)
+    {
+        if (mode == 2 || mode == 3)
+        {
+            for (int i = 0; i < m_Cells.Size(); ++i)
+                m_Cells[i] = BlankCell();
+
+            return;
+        }
+
+        if (mode == 0)
+        {
+            EraseLine(0);
+
+            for (int y = m_CursorY + 1; y < m_Height; ++y)
+                for (int x = 0; x < m_Width; ++x)
+                    At(x, y) = BlankCell();
+        }
+        else if (mode == 1)
+        {
+            EraseLine(1);
+
+            for (int y = 0; y < m_CursorY; ++y)
+                for (int x = 0; x < m_Width; ++x)
+                    At(x, y) = BlankCell();
+        }
+    }
+
+    void InsertCharacters(int count)
+    {
+        if (count < 1) count = 1;
+        if (count > m_Width) count = m_Width;
+
+        for (int x = m_Width - 1; x >= m_CursorX; --x)
+        {
+            int source = x - count;
+            At(x, m_CursorY) =
+                source >= m_CursorX ? At(source, m_CursorY) : BlankCell();
+        }
+    }
+
+    void DeleteCharacters(int count)
+    {
+        if (count < 1) count = 1;
+
+        for (int x = m_CursorX; x < m_Width; ++x)
+        {
+            int source = x + count;
+            At(x, m_CursorY) =
+                source < m_Width ? At(source, m_CursorY) : BlankCell();
+        }
+    }
+
+    void InsertLines(int count)
+    {
+        if (m_CursorY < 0 || m_CursorY >= m_Height)
+            return;
+
+        int bottom = m_HasScrollRegion ? m_ScrollBottom : m_Height - 1;
+
+        if (m_CursorY < m_ScrollTop || m_CursorY > bottom)
+            return;
+
+        if (count < 1) count = 1;
+        if (count > bottom - m_CursorY + 1)
+            count = bottom - m_CursorY + 1;
+
+        for (int n = 0; n < count; ++n)
+        {
+            for (int y = bottom; y > m_CursorY; --y)
+                for (int x = 0; x < m_Width; ++x)
+                    At(x, y) = At(x, y - 1);
+
+            for (int x = 0; x < m_Width; ++x)
+                At(x, m_CursorY) = BlankCell();
+        }
+    }
+
+    void DeleteLines(int count)
+    {
+        if (m_CursorY < 0 || m_CursorY >= m_Height)
+            return;
+
+        int bottom = m_HasScrollRegion ? m_ScrollBottom : m_Height - 1;
+
+        if (m_CursorY < m_ScrollTop || m_CursorY > bottom)
+            return;
+
+        if (count < 1) count = 1;
+        if (count > bottom - m_CursorY + 1)
+            count = bottom - m_CursorY + 1;
+
+        for (int n = 0; n < count; ++n)
+        {
+            for (int y = m_CursorY; y < bottom; ++y)
+                for (int x = 0; x < m_Width; ++x)
+                    At(x, y) = At(x, y + 1);
+
+            for (int x = 0; x < m_Width; ++x)
+                At(x, bottom) = BlankCell();
+        }
+    }
+
+private:
+    int m_Width;
+    int m_Height;
+    int m_CursorX;
+    int m_CursorY;
+    int m_SavedX;
+    int m_SavedY;
+    int m_Foreground;
+    int m_Background;
+    int m_Attributes;
+    int m_ScrollTop;
+    int m_ScrollBottom;
+    bool m_HasScrollRegion;
+    bool m_WrapPending;
+    bool m_Valid;
+    Vector<AnsiCell> m_Cells;
+
+    AnsiCell BlankCell() const
+    {
+        AnsiCell cell;
+
+        cell.Character = ' ';
+        cell.Foreground = m_Foreground;
+        cell.Background = m_Background;
+        cell.Attributes = m_Attributes;
+        cell.Written = 0;
+
+        return cell;
+    }
+
+    AnsiCell& At(int x, int y)
+    {
+        return m_Cells[y * m_Width + x];
+    }
+
+    bool EnsureRows(int rows)
+    {
+        if (rows <= m_Height)
+            return true;
+
+        if (rows < 1 || rows > INT_MAX / m_Width)
+            return false;
+
+        int newHeight = rows;
+        int count = m_Width * newHeight;
+        int oldCount = m_Cells.Size();
+
+        if (!m_Cells.Resize(count))
+            return false;
+
+        for (int i = oldCount; i < count; ++i)
+            m_Cells[i] = BlankCell();
+
+        m_Height = newHeight;
+
+        if (!m_HasScrollRegion)
+            m_ScrollBottom = m_Height - 1;
+
+        return true;
+    }
+};
+
+class AnsiParser
+{
+public:
+    explicit AnsiParser(AnsiScreen& screen) :
+        m_Screen(screen),
+        m_State(StateNormal),
+        m_ParamCount(1),
+        m_Private(false),
+        m_StringEscape(false)
+    {
+        memset(m_Params, 0, sizeof(m_Params));
+    }
+
+    void Parse(const uint8_t* data, size_t size)
+    {
+        if (!data)
+            return;
+
+        for (size_t i = 0; i < size; ++i)
+        {
+            uint8_t c = data[i];
+
+            if (m_State == StateString)
+            {
+                if (c == 0x07)
+                {
+                    m_State = StateNormal;
+                    m_StringEscape = false;
+                }
+                else if (m_StringEscape && c == '\\')
+                {
+                    m_State = StateNormal;
+                    m_StringEscape = false;
+                }
+                else
+                {
+                    m_StringEscape = c == 0x1B;
+                }
+
+                continue;
+            }
+
+            if (m_State == StateEscape)
+            {
+                ProcessEscape(c);
+                continue;
+            }
+
+            if (m_State == StateCsi)
+            {
+                ProcessCSI(c);
+                continue;
+            }
+
+            if (c == 0x1B)
+            {
+                m_State = StateEscape;
+                continue;
+            }
+
+            if (c == '\r')
+                m_Screen.CarriageReturn();
+            else if (c == '\n')
+                m_Screen.LineFeed();
+            else if (c == '\b')
+                m_Screen.Backspace();
+            else if (c == '\t')
+                m_Screen.Tab();
+            else if (c == 0x0B)
+                m_Screen.LineFeed();
+            else if (c == 0x0C)
+                m_Screen.MoveCursor(0, 0);
+            else if (c >= 0x20 && c != 0x7F)
+                m_Screen.Put(c);
+        }
+    }
+
+private:
+    enum State
+    {
+        StateNormal,
+        StateEscape,
+        StateCsi,
+        StateString
+    };
+
+    AnsiScreen& m_Screen;
+    State m_State;
+    int m_Params[16];
+    int m_ParamCount;
+    bool m_Private;
+    bool m_StringEscape;
+
+    int Param(int index, int defaultValue) const
+    {
+        if (index >= m_ParamCount || m_Params[index] == 0)
+            return defaultValue;
+
+        return m_Params[index];
+    }
+
+    void ProcessEscape(uint8_t c)
+    {
+        m_State = StateNormal;
+
+        if (c == '[')
+        {
+            m_State = StateCsi;
+            m_ParamCount = 1;
+            m_Private = false;
+            memset(m_Params, 0, sizeof(m_Params));
+        }
+        else if (c == ']' || c == 'P' || c == '^' || c == '_')
+        {
+            m_State = StateString;
+            m_StringEscape = false;
+        }
+        else if (c == '7')
+            m_Screen.SaveCursor();
+        else if (c == '8')
+            m_Screen.RestoreCursor();
+        else if (c == 'D')
+            m_Screen.LineFeed();
+        else if (c == 'E')
+        {
+            m_Screen.CarriageReturn();
+            m_Screen.LineFeed();
+        }
+        else if (c == 'M')
+            m_Screen.ReverseLineFeed();
+        else if (c == 'c')
+        {
+            m_Screen.ResetAttributes();
+            m_Screen.MoveCursor(0, 0);
+        }
+    }
+
+    void ProcessCSI(uint8_t c)
+    {
+        if ((c == '?' || c == '>' || c == '!' || c == '=') &&
+            m_ParamCount == 1 && m_Params[0] == 0)
+        {
+            m_Private = true;
+            return;
+        }
+
+        if (c >= '0' && c <= '9')
+        {
+            int& value = m_Params[m_ParamCount - 1];
+            int digit = c - '0';
+
+            if (value <= (INT_MAX - digit) / 10)
+                value = value * 10 + digit;
+
+            return;
+        }
+
+        if (c == ';' || c == ':')
+        {
+            if (m_ParamCount < 16)
+                ++m_ParamCount;
+
+            return;
+        }
+
+        if (c >= 0x20 && c <= 0x2F)
+            return;
+
+        if (c >= 0x40 && c <= 0x7E)
+        {
+            ExecuteCSI(c);
+            m_State = StateNormal;
+        }
+        else if (c < 0x20)
+        {
+            if (c == 0x1B)
+                m_State = StateEscape;
+        }
+        else
+        {
+            m_State = StateNormal;
+        }
+    }
+
+    void ExecuteCSI(uint8_t command)
+    {
+        if (m_Private)
+            return;
+
+        int a = Param(0, 1);
+
+        switch (command)
+        {
+            case 'A': m_Screen.MoveRelative(0, -a); break;
+            case 'B': m_Screen.MoveRelative(0, a); break;
+            case 'C': m_Screen.MoveRelative(a, 0); break;
+            case 'D': m_Screen.MoveRelative(-a, 0); break;
+
+            case 'E':
+                m_Screen.MoveRelative(0, a);
+                m_Screen.CarriageReturn();
+                break;
+
+            case 'F':
+                m_Screen.MoveRelative(0, -a);
+                m_Screen.CarriageReturn();
+                break;
+
+            case 'G':
+            case '`':
+                m_Screen.MoveCursor(Param(0, 1) - 1,
+                                    m_Screen.GetCursorY());
+                break;
+
+            case 'd':
+                m_Screen.MoveCursor(m_Screen.GetCursorX(),
+                                    Param(0, 1) - 1);
+                break;
+
+            case 'H':
+            case 'f':
+                m_Screen.MoveCursor(Param(1, 1) - 1,
+                                    Param(0, 1) - 1);
+                break;
+
+            case 'J': m_Screen.EraseDisplay(m_Params[0]); break;
+            case 'K': m_Screen.EraseLine(m_Params[0]); break;
+            case 'X': m_Screen.EraseCharacters(a); break;
+            case 'S': m_Screen.ScrollUp(a); break;
+            case 'T': m_Screen.ScrollDown(a); break;
+            case '@': m_Screen.InsertCharacters(a); break;
+            case 'P': m_Screen.DeleteCharacters(a); break;
+            case 'L': m_Screen.InsertLines(a); break;
+            case 'M': m_Screen.DeleteLines(a); break;
+
+            case 'r':
+                if (m_ParamCount == 1)
+                    m_Screen.ResetScrollRegion();
+                else
+                    m_Screen.SetScrollRegion(
+                        Param(0, 1) - 1,
+                        Param(1, m_Screen.GetHeight()) - 1);
+                break;
+
+            case 's': m_Screen.SaveCursor(); break;
+            case 'u': m_Screen.RestoreCursor(); break;
+            case 'm': ExecuteSGR(); break;
+
+            case 'h':
+            case 'l':
+                break;
+        }
+    }
+
+    void ExecuteSGR()
+    {
+        for (int i = 0; i < m_ParamCount; ++i)
+        {
+            int value = m_Params[i];
+
+            if (value == 0) m_Screen.ResetAttributes();
+            else if (value == 1) m_Screen.SetAttribute(AttrBold, true);
+            else if (value == 4) m_Screen.SetAttribute(AttrUnderline, true);
+            else if (value == 5) m_Screen.SetAttribute(AttrBlink, true);
+            else if (value == 7) m_Screen.SetAttribute(AttrInverse, true);
+            else if (value == 22) m_Screen.SetAttribute(AttrBold, false);
+            else if (value == 24) m_Screen.SetAttribute(AttrUnderline, false);
+            else if (value == 25) m_Screen.SetAttribute(AttrBlink, false);
+            else if (value == 27) m_Screen.SetAttribute(AttrInverse, false);
+            else if (value >= 30 && value <= 37)
+                m_Screen.SetForeground(value - 30);
+            else if (value >= 40 && value <= 47)
+                m_Screen.SetBackground(value - 40);
+            else if (value >= 90 && value <= 97)
+                m_Screen.SetForeground(value - 90 + 8);
+            else if (value >= 100 && value <= 107)
+                m_Screen.SetBackground(value - 100 + 8);
+            else if (value == 39)
+                m_Screen.SetForeground(7);
+            else if (value == 49)
+                m_Screen.SetBackground(0);
+        }
+    }
+};
+
+static int DetectWidth(const uint8_t* data, int size)
+{
+    AnsiScreen screen(4096, 25);
+
+    if (!screen.IsValid())
+        return 80;
+
+    AnsiParser parser(screen);
+    parser.Parse(data, (size_t)size);
+
+    Vector<int> frequencies;
+
+    if (!frequencies.Resize(4097))
+        return 80;
+
+    memset(frequencies.Data(), 0,
+           (size_t)frequencies.Size() * sizeof(int));
+
+    for (int y = 0; y < screen.GetHeight(); ++y)
+    {
+        int extent = screen.GetRowExtent(y);
+
+        if (extent > 0 && extent <= 4096)
+            ++frequencies[extent];
+    }
+
+    int bestWidth = 80;
+    int bestFrequency = -1;
+
+    for (int width = 80; width <= 4096; ++width)
+    {
+        int frequency = frequencies[width];
+
+        if (frequency > bestFrequency ||
+            (frequency == bestFrequency && frequency > 0 &&
+             width > bestWidth))
+        {
+            bestFrequency = frequency;
+            bestWidth = width;
+        }
+    }
+
+    return bestWidth;
+}
+
+class AnsiRenderer
+{
+public:
+    AnsiRenderer(DisplayMode13h& display, const Psf1Font& font) :
+        m_Display(display),
+        m_Font(font),
+        m_ScrollX(0),
+        m_ScrollY(0),
+        m_Scale(1)
+    {
+    }
+
+    bool Initialize()
+    {
+        uint8_t palette[256 * 3];
+
+        BuildPalette(palette);
+
+        if (!m_Display.SetPalette(palette))
+            return false;
+
+        if (!m_ColorLookup.Resize(16 * 16 * 256))
+            return false;
+
+        BuildColorLookup(palette);
+
+        return true;
+    }
+
+    void SetScale(int scale)
+    {
+        m_Scale = ClampInt(scale, 1, 9);
+    }
+
+    int GetScale() const { return m_Scale; }
+
+    void SetScroll(int x, int y)
+    {
+        m_ScrollX = x < 0 ? 0 : x;
+        m_ScrollY = y < 0 ? 0 : y;
+    }
+
+    int GetMaxScrollX(const AnsiScreen& screen) const
+    {
+        long long total = (long long)screen.GetWidth() *
+                          m_Font.GetWidth(m_Scale);
+
+        if (total <= m_Display.GetWidth())
+            return 0;
+
+        total -= m_Display.GetWidth();
+
+        return total > INT_MAX ? INT_MAX : (int)total;
+    }
+
+    int GetMaxScrollY(const AnsiScreen& screen) const
+    {
+        long long total = (long long)screen.GetHeight() *
+                          m_Font.GetHeight(m_Scale);
+
+        if (total <= m_Display.GetHeight())
+            return 0;
+
+        total -= m_Display.GetHeight();
+
+        return total > INT_MAX ? INT_MAX : (int)total;
+    }
+
+    int GetPageScrollY() const
+    {
+        return m_Display.GetHeight() * 3 / 4;
+    }
+
+    void Render(const AnsiScreen& screen)
+    {
+        uint8_t* buffer = m_Display.GetBackBuffer();
+        int pitch = m_Display.GetBackBufferPitch();
+        int width = m_Display.GetWidth();
+        int height = m_Display.GetHeight();
+
+        int glyphWidth = m_Font.GetWidth(m_Scale);
+        int glyphHeight = m_Font.GetHeight(m_Scale);
+
+        memset(buffer, 0, (size_t)pitch * height);
+
+        for (int py = 0; py < height; ++py)
+        {
+            size_t sourceY = (size_t)py + m_ScrollY;
+            size_t cellY = sourceY / glyphHeight;
+            int glyphY = (int)(sourceY % glyphHeight);
+
+            if (cellY >= (size_t)screen.GetHeight())
+                continue;
+
+            uint8_t* row = buffer + py * pitch;
+
+            for (int px = 0; px < width; ++px)
+            {
+                size_t sourceX = (size_t)px + m_ScrollX;
+                size_t cellX = sourceX / glyphWidth;
+                int glyphX = (int)(sourceX % glyphWidth);
+
+                if (cellX >= (size_t)screen.GetWidth())
+                    continue;
+
+                const AnsiCell& cell =
+                    screen.GetCell((int)cellX, (int)cellY);
+
+                int foreground = cell.Foreground;
+                int background = cell.Background;
+
+                if (cell.Attributes & AttrInverse)
+                {
+                    int temporary = foreground;
+                    foreground = background;
+                    background = temporary;
+                }
+
+                if (cell.Attributes & AttrBold)
+                    foreground |= 8;
+
+                const uint8_t* glyph =
+                    m_Font.GetGlyph(cell.Character, m_Scale);
+
+                int coverage = glyph[glyphY * glyphWidth + glyphX];
+
+                if ((cell.Attributes & AttrUnderline) &&
+                    glyphY == glyphHeight - 1)
+                    coverage = 255;
+
+                row[px] = m_ColorLookup[
+                    ((foreground * 16 + background) * 256) + coverage];
+            }
+        }
+    }
+
+private:
+    DisplayMode13h& m_Display;
+    const Psf1Font& m_Font;
+    int m_ScrollX;
+    int m_ScrollY;
+    int m_Scale;
+    Vector<uint8_t> m_ColorLookup;
+
+    static void BuildPalette(uint8_t* palette)
+    {
+        // Standard ANSI RGB values, including the bright colour variants.
+        static const uint8_t colors[16][3] =
+        {
+            {   0,   0,   0 },
+            { 170,   0,   0 },
+            {   0, 170,   0 },
+            { 170,  85,   0 },
+            {   0,   0, 170 },
+            { 170,   0, 170 },
+            {   0, 170, 170 },
+            { 170, 170, 170 },
+
+            {  85,  85,  85 },
+            { 255,  85,  85 },
+            {  85, 255,  85 },
+            { 255, 255,  85 },
+            {  85,  85, 255 },
+            { 255,  85, 255 },
+            {  85, 255, 255 },
+            { 255, 255, 255 }
+        };
+
+        // Each ANSI colour gets sixteen brightness levels.
+        // Palette index = brightness * 16 + ANSI colour.
+        for (int brightness = 0; brightness < 16; ++brightness)
+        {
+            int factor = brightness * 255 / 15;
+
+            for (int color = 0; color < 16; ++color)
+            {
+                int index = brightness * 16 + color;
+
+                palette[index * 3 + 0] =
+                    (uint8_t)(colors[color][0] * factor / 255);
+
+                palette[index * 3 + 1] =
+                    (uint8_t)(colors[color][1] * factor / 255);
+
+                palette[index * 3 + 2] =
+                    (uint8_t)(colors[color][2] * factor / 255);
+            }
+        }
+    }
+
+    static uint8_t FindNearestColor(const uint8_t* palette,
+                                    int red, int green, int blue)
+    {
+        int bestDistance = INT_MAX;
+        int bestIndex = 0;
+
+        for (int i = 0; i < 256; ++i)
+        {
+            int dr = red - palette[i * 3 + 0];
+            int dg = green - palette[i * 3 + 1];
+            int db = blue - palette[i * 3 + 2];
+
+            int distance = dr * dr + dg * dg + db * db;
+
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestIndex = i;
+
+                if (distance == 0)
+                    break;
+            }
+        }
+
+        return (uint8_t)bestIndex;
+    }
+
+    void BuildColorLookup(const uint8_t* palette)
+    {
+        // The lookup avoids doing RGB blending and palette searches
+        // for every screen pixel during rendering.
+        for (int foreground = 0; foreground < 16; ++foreground)
+        {
+            for (int background = 0; background < 16; ++background)
+            {
+                const uint8_t* fg = palette + 15 * 16 * 3 +
+                                    foreground * 3;
+
+                const uint8_t* bg = palette + 15 * 16 * 3 +
+                                    background * 3;
+
+                for (int coverage = 0; coverage < 256; ++coverage)
+                {
+                    int inverseCoverage = 255 - coverage;
+
+                    int red =
+                        (fg[0] * coverage + bg[0] * inverseCoverage) / 255;
+
+                    int green =
+                        (fg[1] * coverage + bg[1] * inverseCoverage) / 255;
+
+                    int blue =
+                        (fg[2] * coverage + bg[2] * inverseCoverage) / 255;
+
+                    int index =
+                        ((foreground * 16 + background) * 256) + coverage;
+
+                    m_ColorLookup[index] =
+                        FindNearestColor(palette, red, green, blue);
+                }
+            }
+        }
+    }
+};
+
+static bool LoadFile(const char* filename, Vector<uint8_t>& data)
+{
+    FILE* file = fopen(filename, "rb");
+
+    if (!file)
+        return false;
+
+    if (fseek(file, 0, SEEK_END) != 0)
+    {
+        fclose(file);
+        return false;
+    }
+
+    long length = ftell(file);
+
+    if (length < 0 || length > INT_MAX ||
+        fseek(file, 0, SEEK_SET) != 0)
+    {
+        fclose(file);
+        return false;
+    }
+
+    if (!data.Resize((int)length))
+    {
+        fclose(file);
+        return false;
+    }
+
+    if (length > 0 &&
+        fread(data.Data(), 1, (size_t)length, file) != (size_t)length)
+    {
+        fclose(file);
+        return false;
+    }
+
+    fclose(file);
+    return true;
+}
+
+static int RunViewer(const char* fontFilename, const char* ansiFilename)
+{
+    DisplayMode13h display;
+    Keyboard keyboard;
+    Mouse mouse;
+
+    Psf1Font font;
+    Vector<uint8_t> fileData;
+    SauceInfo sauce;
+
+    bool displayInitialized = false;
+    bool keyboardInitialized = false;
+    bool mouseInitialized = false;
+    int result = 1;
+
+    if (!font.Load(fontFilename))
+    {
+        fprintf(stderr, "ANSI viewer: unable to load PSF1 font: %s\n",
+                fontFilename);
+        return 1;
+    }
+
+    if (!LoadFile(ansiFilename, fileData))
+    {
+        fprintf(stderr, "ANSI viewer: unable to load file: %s\n",
+                ansiFilename);
+        return 1;
+    }
+
+    StripSauce(fileData, sauce);
+
+    int width = sauce.Width;
+    int height = sauce.Height;
+
+    if (width <= 0)
+        width = DetectWidth(fileData.Data(), fileData.Size());
+
+    if (height <= 0)
+        height = 25;
+
+    AnsiScreen screen(width, height);
+
+    if (!screen.IsValid())
+    {
+        fprintf(stderr, "ANSI viewer: unable to allocate screen.\n");
+        return 1;
+    }
+
+    AnsiParser parser(screen);
+    parser.Parse(fileData.Data(), (size_t)fileData.Size());
+
+    fprintf(stderr, "ANSI dimensions: %d columns x %d rows\n",
+            screen.GetWidth(), screen.GetHeight());
+
+    if (sauce.Width > 0 || sauce.Height > 0)
+        fprintf(stderr, "SAUCE dimensions: %d columns x %d rows\n",
+                sauce.Width, sauce.Height);
+
+    if (!display.Initialize())
+    {
+        fprintf(stderr, "ANSI viewer: display initialization failed.\n");
+        display.Shutdown();
+        return 1;
+    }
+
+    displayInitialized = true;
+
+    {
+        AnsiRenderer renderer(display, font);
+
+        if (!renderer.Initialize())
+        {
+            fprintf(stderr, "ANSI viewer: palette initialization failed.\n");
+            goto cleanup;
+        }
+    }
+
+    if (!keyboard.Initialize())
+    {
+        fprintf(stderr, "ANSI viewer: keyboard initialization failed.\n");
+        goto cleanup;
+    }
+
+    keyboardInitialized = true;
+
+    if (!mouse.Initialize())
+    {
+        fprintf(stderr, "ANSI viewer: mouse initialization failed.\n");
+        goto cleanup;
+    }
+
+    mouseInitialized = true;
+
+    {
+        AnsiRenderer renderer(display, font);
+
+        if (!renderer.Initialize())
+        {
+            fprintf(stderr, "ANSI viewer: palette initialization failed.\n");
+            goto cleanup;
+        }
+
+        int scrollX = 0;
+        int scrollY = 0;
+
+        while (!StopRequested)
+        {
+            keyboard.Update();
+            mouse.Update();
+
+            if (!keyboard.IsConsoleActive())
+                break;
+
+            bool ctrlDown =
+                keyboard.IsDown(Keyboard::KeyLeftCtrl) ||
+                keyboard.IsDown(Keyboard::KeyRightCtrl);
+
+            if ((ctrlDown && keyboard.IsDown(Keyboard::KeyC)) ||
+                keyboard.IsDown(Keyboard::KeyEscape))
+                break;
+
+            if (keyboard.IsDown(Keyboard::KeyLeft)) scrollX -= 3;
+            if (keyboard.IsDown(Keyboard::KeyRight)) scrollX += 3;
+            if (keyboard.IsDown(Keyboard::KeyUp)) scrollY -= 3;
+            if (keyboard.IsDown(Keyboard::KeyDown)) scrollY += 3;
+
+            if (keyboard.WasPressed(Keyboard::KeyPageUp))
+                scrollY -= renderer.GetPageScrollY();
+
+            if (keyboard.WasPressed(Keyboard::KeyPageDown))
+                scrollY += renderer.GetPageScrollY();
+
+            if (keyboard.WasPressed(Keyboard::KeyHome))
+            {
+                scrollX = 0;
+                scrollY = 0;
+            }
+
+            if (keyboard.WasPressed(Keyboard::KeyEnd))
+                scrollY = renderer.GetMaxScrollY(screen);
+
+            if (keyboard.WasPressed(Keyboard::Key1)) renderer.SetScale(1);
+            if (keyboard.WasPressed(Keyboard::Key2)) renderer.SetScale(2);
+            if (keyboard.WasPressed(Keyboard::Key3)) renderer.SetScale(3);
+            if (keyboard.WasPressed(Keyboard::Key4)) renderer.SetScale(4);
+            if (keyboard.WasPressed(Keyboard::Key5)) renderer.SetScale(5);
+            if (keyboard.WasPressed(Keyboard::Key6)) renderer.SetScale(6);
+            if (keyboard.WasPressed(Keyboard::Key7)) renderer.SetScale(7);
+            if (keyboard.WasPressed(Keyboard::Key8)) renderer.SetScale(8);
+            if (keyboard.WasPressed(Keyboard::Key9)) renderer.SetScale(9);
+
+            scrollX += mouse.GetDeltaX();
+            scrollY += mouse.GetDeltaY();
+
+            scrollX = ClampInt(scrollX, 0, renderer.GetMaxScrollX(screen));
+            scrollY = ClampInt(scrollY, 0, renderer.GetMaxScrollY(screen));
+
+            renderer.SetScroll(scrollX, scrollY);
+            renderer.Render(screen);
+
+            if (!display.Present())
+            {
+                fprintf(stderr, "ANSI viewer: display presentation failed.\n");
+                result = 1;
+                break;
+            }
+
+            result = 0;
+        }
+    }
+
+cleanup:
+    if (mouseInitialized) mouse.Shutdown();
+    if (keyboardInitialized) keyboard.Shutdown();
+    if (displayInitialized) display.Shutdown();
+
+    return result;
+}
+
+int main(int argc, char** argv)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+
+    action.sa_handler = HandleSignal;
+    sigemptyset(&action.sa_mask);
+
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGHUP, &action, NULL);
+
+    if (argc != 3)
+    {
+        fprintf(stderr, "Usage: %s font.psf file.ans\n", argv[0]);
+        return 1;
+    }
+
+    return RunViewer(argv[1], argv[2]);
+}

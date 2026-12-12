@@ -21,7 +21,7 @@ namespace vgd
 
         virtual uint8_t* GetBackBuffer() { return nullptr; }
         virtual int GetBackBufferPitch() const { return 0; }
-        virtual bool SetPalette(const uint8_t* palette) { return true; }
+        virtual bool SetPalette(const uint8_t* ) { return true; }
 
     };
 }
