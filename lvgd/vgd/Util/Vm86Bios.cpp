@@ -106,8 +106,9 @@ namespace vgd
     {
         if (m_Initialized)
             return true;
-        if (sizeof(void*) != 4 || geteuid() != 0)
-            return false;
+
+        //if (sizeof(void*) != 4 || geteuid() != 0)
+        //    return false;
 
         m_MemoryFd = open("/dev/mem", O_RDWR | O_SYNC);
         if (m_MemoryFd < 0)

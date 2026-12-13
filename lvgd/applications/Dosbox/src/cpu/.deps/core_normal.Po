@@ -1,0 +1,100 @@
+core_normal.o: core_normal.cpp /usr/include/stdio.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/features.h \
+ /usr/include/sys/cdefs.h /usr/include/gnu/stubs.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include/stddef.h \
+ /usr/include/bits/types.h /usr/include/bits/wordsize.h \
+ /usr/include/bits/typesizes.h /usr/include/libio.h \
+ /usr/include/_G_config.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/wchar.h \
+ /usr/include/bits/wchar.h /usr/include/gconv.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include/stdarg.h \
+ /usr/include/bits/stdio_lim.h /usr/include/bits/sys_errlist.h \
+ /usr/include/bits/stdio.h ../../include/dosbox.h ../../config.h \
+ ../../include/logging.h ../../include/mem.h ../../include/cpu.h \
+ ../../include/regs.h lazyflags.h ../../include/regs.h \
+ ../../include/inout.h ../../include/callback.h ../../include/pic.h \
+ ../../include/fpu.h ../../include/paging.h instructions.h \
+ core_normal/support.h core_normal/helpers.h core_normal/table_ea.h \
+ core_normal/../modrm.h core_normal/string.h core_normal/prefix_none.h \
+ core_normal/prefix_0f.h core_normal/prefix_66.h \
+ core_normal/prefix_66_0f.h
+
+/usr/include/stdio.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/features.h:
+
+/usr/include/sys/cdefs.h:
+
+/usr/include/gnu/stubs.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include/stddef.h:
+
+/usr/include/bits/types.h:
+
+/usr/include/bits/wordsize.h:
+
+/usr/include/bits/typesizes.h:
+
+/usr/include/libio.h:
+
+/usr/include/_G_config.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/wchar.h:
+
+/usr/include/bits/wchar.h:
+
+/usr/include/gconv.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include/stdarg.h:
+
+/usr/include/bits/stdio_lim.h:
+
+/usr/include/bits/sys_errlist.h:
+
+/usr/include/bits/stdio.h:
+
+../../include/dosbox.h:
+
+../../config.h:
+
+../../include/logging.h:
+
+../../include/mem.h:
+
+../../include/cpu.h:
+
+../../include/regs.h:
+
+lazyflags.h:
+
+../../include/regs.h:
+
+../../include/inout.h:
+
+../../include/callback.h:
+
+../../include/pic.h:
+
+../../include/fpu.h:
+
+../../include/paging.h:
+
+instructions.h:
+
+core_normal/support.h:
+
+core_normal/helpers.h:
+
+core_normal/table_ea.h:
+
+core_normal/../modrm.h:
+
+core_normal/string.h:
+
+core_normal/prefix_none.h:
+
+core_normal/prefix_0f.h:
+
+core_normal/prefix_66.h:
+
+core_normal/prefix_66_0f.h:

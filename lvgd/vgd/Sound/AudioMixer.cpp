@@ -10,6 +10,52 @@ static void MemoryBarrier()
     __asm__ __volatile__("" ::: "memory");
 }
 
+void AudioMixer::LockEventQueue()
+{
+    int value = 1;
+
+    do
+    {
+        __asm__ __volatile__(
+            "xchgl %0, %1"
+            : "+r"(value), "+m"(m_EventLock)
+            :
+            : "memory");
+    }
+    while (value != 0);
+}
+
+void AudioMixer::UnlockEventQueue()
+{
+    MemoryBarrier();
+    m_EventLock = 0;
+}
+
+bool AudioMixer::EventComesBefore(const Event& a, const Event& b) const
+{
+    if (a.Frame != b.Frame)
+        return a.Frame < b.Frame;
+
+    return a.Sequence < b.Sequence;
+}
+
+bool AudioMixer::GetNextEventFrame(uint64_t& frame)
+{
+    bool available = false;
+
+    LockEventQueue();
+
+    if (m_EventCount != 0)
+    {
+        frame = m_Events[0].Frame;
+        available = true;
+    }
+
+    UnlockEventQueue();
+
+    return available;
+}
+
 static int VolumeToGain(int volume)
 {
     if (volume <= 0)
@@ -34,17 +80,17 @@ static int ClampSample(int sample)
 
 AudioMixer::AudioMixer()
     : m_SampleRate(0),
-      m_OutputChannels(0),
-      m_Initialized(false),
-      m_Playing(0),
-      m_EventHead(0),
-      m_EventTail(0),
-      m_LastScheduledFrame(0),
-      m_MixedFramePosition(0),
-      m_FrameSequence(0),
-      m_PublishedFrameLow(0),
-      m_PublishedFrameHigh(0),
-      m_UsesPcmMidi(false)
+        m_OutputChannels(0),
+        m_Initialized(false),
+        m_Playing(0),
+        m_MixedFramePosition(0),
+        m_FrameSequence(0),
+        m_PublishedFrameLow(0),
+        m_PublishedFrameHigh(0),
+        m_EventCount(0),
+        m_EventLock(0),
+        m_NextEventSequence(0),
+        m_UsesPcmMidi(false)
 {
     memset(m_Voices, 0, sizeof(m_Voices));
     memset(m_Events, 0, sizeof(m_Events));
@@ -68,9 +114,9 @@ bool AudioMixer::Initialize(int sampleRate, int outputChannels)
     m_OutputChannels = outputChannels;
     m_Playing = 0;
 
-    m_EventHead = 0;
-    m_EventTail = 0;
-    m_LastScheduledFrame = 0;
+    m_EventCount = 0;
+    m_EventLock = 0;
+    m_NextEventSequence = 0;
 
     m_MixedFramePosition = 0;
     m_FrameSequence = 0;
@@ -172,21 +218,33 @@ uint64_t AudioMixer::GetMixedFramePosition() const
 
 bool AudioMixer::QueueEvent(const Event& event)
 {
-    const uint32_t head = m_EventHead;
-    const uint32_t next = (head + 1U) & (EventQueueCapacity - 1U);
-    const uint32_t tail = m_EventTail;
+    LockEventQueue();
 
-    if (next == tail)
+    if (m_EventCount >= EventQueueCapacity)
+    {
+        UnlockEventQueue();
         return false;
+    }
 
-    if (head != tail && event.Frame < m_LastScheduledFrame)
-        return false;
+    Event queuedEvent = event;
+    queuedEvent.Sequence = m_NextEventSequence++;
 
-    m_Events[head] = event;
-    m_LastScheduledFrame = event.Frame;
+    uint32_t index = m_EventCount++;
 
-    MemoryBarrier();
-    m_EventHead = next;
+    while (index > 0)
+    {
+        const uint32_t parent = (index - 1U) / 2U;
+
+        if (!EventComesBefore(queuedEvent, m_Events[parent]))
+            break;
+
+        m_Events[index] = m_Events[parent];
+        index = parent;
+    }
+
+    m_Events[index] = queuedEvent;
+
+    UnlockEventQueue();
 
     return true;
 }
@@ -484,22 +542,59 @@ void AudioMixer::ProcessEvents(uint64_t frame)
 {
     for (;;)
     {
-        const uint32_t tail = m_EventTail;
+        Event event;
+        bool available = false;
 
-        MemoryBarrier();
+        LockEventQueue();
 
-        if (tail == m_EventHead)
+        if (m_EventCount != 0 &&
+            m_Events[0].Frame <= frame)
+        {
+            event = m_Events[0];
+
+            --m_EventCount;
+
+            if (m_EventCount != 0)
+            {
+                Event lastEvent = m_Events[m_EventCount];
+
+                uint32_t index = 0;
+
+                for (;;)
+                {
+                    uint32_t left = index * 2U + 1U;
+                    uint32_t right = left + 1U;
+
+                    if (left >= m_EventCount)
+                        break;
+
+                    uint32_t child = left;
+
+                    if (right < m_EventCount &&
+                        EventComesBefore(m_Events[right], m_Events[left]))
+                    {
+                        child = right;
+                    }
+
+                    if (!EventComesBefore(m_Events[child], lastEvent))
+                        break;
+
+                    m_Events[index] = m_Events[child];
+                    index = child;
+                }
+
+                m_Events[index] = lastEvent;
+            }
+
+            available = true;
+        }
+
+        UnlockEventQueue();
+
+        if (!available)
             break;
-
-        if (m_Events[tail].Frame > frame)
-            break;
-
-        const Event event = m_Events[tail];
 
         ApplyEvent(event);
-
-        MemoryBarrier();
-        m_EventTail = (tail + 1U) & (EventQueueCapacity - 1U);
     }
 }
 
@@ -690,14 +785,10 @@ void AudioMixer::Mix(int16_t* output, int frames)
         ProcessEvents(framePosition);
 
         int spanFrames = frames - framesMixed;
-        const uint32_t tail = m_EventTail;
+        uint64_t nextEventFrame;
 
-        MemoryBarrier();
-
-        if (tail != m_EventHead)
+        if (GetNextEventFrame(nextEventFrame))
         {
-            const uint64_t nextEventFrame = m_Events[tail].Frame;
-
             if (nextEventFrame <= framePosition)
                 continue;
 

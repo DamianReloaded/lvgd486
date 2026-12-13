@@ -1,0 +1,38 @@
+vga_misc.o: vga_misc.cpp ../../include/dosbox.h ../../config.h \
+ ../../include/logging.h ../../include/inout.h ../../include/pic.h \
+ ../../include/vga.h /usr/include/math.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/features.h \
+ /usr/include/sys/cdefs.h /usr/include/gnu/stubs.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/bits/huge_val.h \
+ /usr/include/bits/nan.h /usr/include/bits/mathdef.h \
+ /usr/include/bits/mathcalls.h /usr/include/bits/mathinline.h
+
+../../include/dosbox.h:
+
+../../config.h:
+
+../../include/logging.h:
+
+../../include/inout.h:
+
+../../include/pic.h:
+
+../../include/vga.h:
+
+/usr/include/math.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/features.h:
+
+/usr/include/sys/cdefs.h:
+
+/usr/include/gnu/stubs.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/bits/huge_val.h:
+
+/usr/include/bits/nan.h:
+
+/usr/include/bits/mathdef.h:
+
+/usr/include/bits/mathcalls.h:
+
+/usr/include/bits/mathinline.h:

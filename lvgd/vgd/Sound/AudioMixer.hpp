@@ -134,6 +134,7 @@ private:
     struct Event
     {
         uint64_t Frame;
+        uint64_t Sequence;
         EventType Type;
         int VoiceIndex;
 
@@ -169,6 +170,11 @@ private:
 
     bool MapVoice(int logicalVoice, bool isInstrument, int& physicalVoice) const;
 
+    void LockEventQueue();
+    void UnlockEventQueue();
+    bool GetNextEventFrame(uint64_t& frame);
+    bool EventComesBefore(const Event& a, const Event& b) const;
+
     int m_SampleRate;
     int m_OutputChannels;
     bool m_Initialized;
@@ -178,10 +184,11 @@ private:
 
     // Single producer: control thread.
     // Single consumer: audio worker.
+    // Fixed-capacity frame-sorted event heap.
     Event m_Events[EventQueueCapacity];
-    volatile uint32_t m_EventHead;
-    volatile uint32_t m_EventTail;
-    uint64_t m_LastScheduledFrame;
+    uint32_t m_EventCount;
+    volatile int m_EventLock;
+    uint64_t m_NextEventSequence;
 
     uint64_t m_MixedFramePosition;
 

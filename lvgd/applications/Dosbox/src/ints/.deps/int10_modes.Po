@@ -1,0 +1,35 @@
+int10_modes.o: int10_modes.cpp /usr/include/string.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/features.h \
+ /usr/include/sys/cdefs.h /usr/include/gnu/stubs.h \
+ /usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include/stddef.h \
+ /usr/include/xlocale.h ../../include/dosbox.h ../../config.h \
+ ../../include/logging.h ../../include/mem.h ../../include/inout.h \
+ int10.h ../../include/vga.h ../../include/mouse.h
+
+/usr/include/string.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include-fixed/features.h:
+
+/usr/include/sys/cdefs.h:
+
+/usr/include/gnu/stubs.h:
+
+/usr/local/lib/gcc/i686-pc-linux-gnu/5.4.0/include/stddef.h:
+
+/usr/include/xlocale.h:
+
+../../include/dosbox.h:
+
+../../config.h:
+
+../../include/logging.h:
+
+../../include/mem.h:
+
+../../include/inout.h:
+
+int10.h:
+
+../../include/vga.h:
+
+../../include/mouse.h:
