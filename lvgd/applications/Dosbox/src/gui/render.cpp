@@ -35,11 +35,162 @@
 #include "render_scalers.h"
 
 extern bool ForceMode13h;
+bool ScaleToMode13h = true;
 
 Render_t render;
 ScalerLineHandler_t RENDER_DrawLine;
 
-static void RENDER_CallBack( GFX_CallBackFunctions_t function );
+static bool DirectMode13h = false;
+static bool DirectMode13hCapture = false;
+
+static const Bit8u* DirectPendingSource = NULL;
+static Bit8u* DirectPendingDestination = NULL;
+static Bitu DirectPendingLines = 0;
+
+static Bit8u* DirectBackBuffer = NULL;
+static Bitu DirectBackBufferPitch = 0;
+static Bitu Mode13hScaleOutputLine = 0;
+
+static void RENDER_CallBack(GFX_CallBackFunctions_t function);
+
+static void RENDER_DirectMode13hFlush(void)
+{
+    if (!DirectPendingLines)
+        return;
+
+    memcpy(
+        DirectPendingDestination,
+        DirectPendingSource,
+        DirectPendingLines * 320);
+
+    DirectPendingSource = NULL;
+    DirectPendingDestination = NULL;
+    DirectPendingLines = 0;
+}
+
+static void RENDER_DirectMode13hQueueCopy(
+    const Bit8u* src,
+    Bit8u* dst)
+{
+    if (DirectPendingLines &&
+        src == DirectPendingSource + DirectPendingLines * 320 &&
+        dst == DirectPendingDestination + DirectPendingLines * 320)
+    {
+        DirectPendingLines++;
+        return;
+    }
+
+    RENDER_DirectMode13hFlush();
+
+    DirectPendingSource = src;
+    DirectPendingDestination = dst;
+    DirectPendingLines = 1;
+}
+
+static void RENDER_DirectMode13hAdvanceLine(void)
+{
+    render.scale.cacheRead += render.scale.cachePitch;
+    render.scale.inLine++;
+    render.scale.outLine++;
+}
+
+static void RENDER_DirectMode13hCopyAllLineHandler(const void* s)
+{
+    Bit8u* dst =
+        render.scale.outWrite +
+        render.scale.outPitch * render.scale.outLine;
+
+    if (s)
+    {
+        const Bit8u* src = (const Bit8u*)s;
+
+        if (DirectMode13hCapture)
+            memcpy(render.scale.cacheRead, src, 320);
+
+        RENDER_DirectMode13hQueueCopy(src, dst);
+    }
+    else
+    {
+        RENDER_DirectMode13hFlush();
+        memset(dst, 0, 320);
+
+        if (DirectMode13hCapture)
+            memset(render.scale.cacheRead, 0, 320);
+    }
+
+    RENDER_DirectMode13hAdvanceLine();
+}
+
+static void RENDER_DirectMode13hUpdateLineHandler(const void* s)
+{
+    if (s)
+    {
+        const Bit8u* src = (const Bit8u*)s;
+        Bit8u* dst =
+            render.scale.outWrite +
+            render.scale.outPitch * render.scale.outLine;
+
+        if (DirectMode13hCapture)
+            memcpy(render.scale.cacheRead, src, 320);
+
+        if (memcmp(src, dst, 320) != 0)
+            RENDER_DirectMode13hQueueCopy(src, dst);
+    }
+
+    RENDER_DirectMode13hAdvanceLine();
+}
+
+static void RENDER_EmptyLineHandler(const void* src)
+{
+}
+
+static void RENDER_DirectMode13hStartLineHandler(const void* s)
+{
+    if (!s)
+    {
+        RENDER_DirectMode13hAdvanceLine();
+        return;
+    }
+
+    const Bit8u* src = (const Bit8u*)s;
+
+    if (DirectMode13hCapture)
+        memcpy(render.scale.cacheRead, src, 320);
+
+    if (!DirectBackBuffer)
+    {
+        RENDER_DrawLine = RENDER_EmptyLineHandler;
+        return;
+    }
+
+    Bit8u* dst =
+        DirectBackBuffer +
+        DirectBackBufferPitch * render.scale.outLine;
+
+    if (memcmp(src, dst, 320) == 0)
+    {
+        RENDER_DirectMode13hAdvanceLine();
+        return;
+    }
+
+    if (!GFX_StartUpdate(render.scale.outWrite, render.scale.outPitch))
+    {
+        RENDER_DirectMode13hAdvanceLine();
+        RENDER_DrawLine = RENDER_EmptyLineHandler;
+        return;
+    }
+
+    DirectBackBuffer = render.scale.outWrite;
+    DirectBackBufferPitch = render.scale.outPitch;
+
+    dst =
+        render.scale.outWrite +
+        render.scale.outPitch * render.scale.outLine;
+
+    RENDER_DrawLine = RENDER_DirectMode13hUpdateLineHandler;
+    RENDER_DirectMode13hQueueCopy(src, dst);
+    RENDER_DirectMode13hAdvanceLine();
+}
 
 static void Check_Palette(void) {
 	/* Clean up any previous changed palette data */
@@ -94,9 +245,6 @@ void RENDER_SetPal(Bit8u entry,Bit8u red,Bit8u green,Bit8u blue) {
 	render.pal.rgb[entry].blue=blue;
 	if (render.pal.first>entry) render.pal.first=entry;
 	if (render.pal.last<entry) render.pal.last=entry;
-}
-
-static void RENDER_EmptyLineHandler(const void * src) {
 }
 
 static Bitu RENDER_Mode13hCropTop(void)
@@ -184,6 +332,12 @@ static void RENDER_Mode13hClearCacheHandler(const void* s)
 
 static void RENDER_StartLineHandler(const void* s)
 {
+    if (DirectMode13h)
+    {
+        RENDER_DirectMode13hStartLineHandler(s);
+        return;
+    }
+
     if (ForceMode13h && render.src.bpp == 8)
     {
         const Bitu sourceY = render.scale.outLine;
@@ -194,10 +348,7 @@ static void RENDER_StartLineHandler(const void* s)
         if (sourceY < cropTop)
         {
             if (src)
-            {
-                for (Bitu x = 0; x < render.src.width; x++)
-                    cache[x] = src[x];
-            }
+                memcpy(cache, src, render.src.width);
 
             render.scale.cacheRead += render.scale.cachePitch;
             render.scale.inLine++;
@@ -235,10 +386,7 @@ static void RENDER_StartLineHandler(const void* s)
         }
 
         if (src)
-        {
-            for (Bitu x = 0; x < render.src.width; x++)
-                cache[x] = src[x];
-        }
+            memcpy(cache, src, render.src.width);
 
         render.scale.cacheRead += render.scale.cachePitch;
         Scaler_ChangedLines[0] += Scaler_Aspect[sourceY];
@@ -292,8 +440,32 @@ static void RENDER_FinishLineHandler(const void * s) {
 	render.scale.cacheRead += render.scale.cachePitch;
 }
 
+static void RENDER_Mode13hScaleLineHandlerInternal(const void* s, bool redraw);
+
+static void RENDER_Mode13hScaleLineHandler(const void* s)
+{
+    RENDER_Mode13hScaleLineHandlerInternal(s, false);
+}
+
+static void RENDER_Mode13hScaleRedrawLineHandler(const void* s)
+{
+    RENDER_Mode13hScaleLineHandlerInternal(s, true);
+}
+
 static void RENDER_ClearCacheHandler(const void* s)
 {
+    if (DirectMode13h)
+    {
+        RENDER_DirectMode13hCopyAllLineHandler(s);
+        return;
+    }
+
+    if (ForceMode13h && ScaleToMode13h && render.src.bpp == 8)
+    {
+        RENDER_Mode13hScaleRedrawLineHandler(s);
+        return;
+    }
+
     if (ForceMode13h && render.src.bpp == 8)
     {
         RENDER_Mode13hClearCacheHandler(s);
@@ -314,6 +486,128 @@ static void RENDER_ClearCacheHandler(const void* s)
     }
 
     render.scale.lineHandler(s);
+}
+
+static Bitu RENDER_Mode13hScaleLineCount(Bitu sourceY)
+{
+    Bitu count = 0;
+
+    while (Mode13hScaleOutputLine + count < 200 &&
+           ((Mode13hScaleOutputLine + count) * render.src.height) / 200 == sourceY)
+    {
+        count++;
+    }
+
+    return count;
+}
+
+static bool RENDER_Mode13hScaleLineChanged(const Bit8u* src, const Bit8u* cache)
+{
+    const Bitu sourceWidth = render.src.width;
+
+    for (Bitu x = 0; x < 320; x++)
+    {
+        const Bitu sourceX = (x * sourceWidth) / 320;
+        const Bit8u pixel = src ? src[sourceX] : 0;
+
+        if (pixel != cache[sourceX])
+            return true;
+    }
+
+    return false;
+}
+
+static void RENDER_Mode13hScaleCacheLine(const Bit8u* src, Bit8u* cache)
+{
+    if (src)
+        memcpy(cache, src, render.src.width);
+    else
+        memset(cache, 0, render.src.width);
+}
+
+static void RENDER_Mode13hScaleLineHandlerInternal(const void* s, bool redraw)
+{
+    const Bitu sourceY = render.scale.inLine;
+    const Bitu outputCount = RENDER_Mode13hScaleLineCount(sourceY);
+    const Bit8u* src = (const Bit8u*)s;
+    Bit8u* cache = render.scale.cacheRead;
+
+    if (outputCount)
+    {
+        const bool changed = redraw || RENDER_Mode13hScaleLineChanged(src, cache);
+
+        if (changed)
+        {
+            for (Bitu row = 0; row < outputCount; row++)
+            {
+                Bit8u* dst = render.scale.outWrite;
+
+                if (src)
+                {
+                    for (Bitu x = 0; x < 320; x++)
+                    {
+                        const Bitu sourceX = (x * render.src.width) / 320;
+                        dst[x] = src[sourceX];
+                    }
+                }
+                else
+                {
+                    memset(dst, 0, 320);
+                }
+
+                RENDER_Mode13hAddLines(1, 1);
+                Mode13hScaleOutputLine++;
+            }
+        }
+        else
+        {
+            RENDER_Mode13hAddLines(0, outputCount);
+            Mode13hScaleOutputLine += outputCount;
+        }
+    }
+
+    RENDER_Mode13hScaleCacheLine(src, cache);
+
+    render.scale.cacheRead += render.scale.cachePitch;
+    render.scale.inLine++;
+    render.scale.outLine++;
+}
+
+static void RENDER_Mode13hScaleStartLineHandler(const void* s)
+{
+    const Bitu sourceY = render.scale.inLine;
+    const Bitu outputCount = RENDER_Mode13hScaleLineCount(sourceY);
+    const Bit8u* src = (const Bit8u*)s;
+    Bit8u* cache = render.scale.cacheRead;
+
+    if (outputCount && RENDER_Mode13hScaleLineChanged(src, cache))
+    {
+        if (!GFX_StartUpdate(render.scale.outWrite, render.scale.outPitch))
+        {
+            RENDER_DrawLine = RENDER_EmptyLineHandler;
+            return;
+        }
+
+        /* All output rows processed so far were unchanged. */
+        render.scale.outWrite += render.scale.outPitch * Mode13hScaleOutputLine;
+        Scaler_ChangedLines[0] = Mode13hScaleOutputLine;
+
+        RENDER_DrawLine = RENDER_Mode13hScaleLineHandler;
+        RENDER_DrawLine(s);
+        return;
+    }
+
+    RENDER_Mode13hScaleCacheLine(src, cache);
+
+    if (outputCount)
+    {
+        Scaler_ChangedLines[0] += outputCount;
+        Mode13hScaleOutputLine += outputCount;
+    }
+
+    render.scale.cacheRead += render.scale.cachePitch;
+    render.scale.inLine++;
+    render.scale.outLine++;
 }
 
 bool RENDER_StartUpdate(void)
@@ -341,8 +635,41 @@ bool RENDER_StartUpdate(void)
     render.scale.outWrite = 0;
     render.scale.outPitch = 0;
 
+    Mode13hScaleOutputLine = 0;
+
     Scaler_ChangedLines[0] = 0;
     Scaler_ChangedLineIndex = 0;
+
+    if (DirectMode13h)
+    {
+        DirectPendingSource = NULL;
+        DirectPendingDestination = NULL;
+        DirectPendingLines = 0;
+
+        DirectMode13hCapture =
+            (CaptureState & (CAPTURE_IMAGE | CAPTURE_VIDEO)) != 0;
+
+        if (render.scale.clearCache)
+        {
+            if (!GFX_StartUpdate(render.scale.outWrite, render.scale.outPitch))
+                return false;
+
+            DirectBackBuffer = render.scale.outWrite;
+            DirectBackBufferPitch = render.scale.outPitch;
+
+            render.fullFrame = true;
+            render.scale.clearCache = false;
+            RENDER_DrawLine = RENDER_DirectMode13hCopyAllLineHandler;
+        }
+        else
+        {
+            RENDER_DrawLine = RENDER_DirectMode13hStartLineHandler;
+            render.fullFrame = DirectMode13hCapture;
+        }
+
+        render.updating = true;
+        return true;
+    }
 
     if (GCC_UNLIKELY(render.scale.clearCache))
     {
@@ -353,9 +680,16 @@ bool RENDER_StartUpdate(void)
         render.scale.clearCache = false;
 
         if (ForceMode13h && render.src.bpp == 8)
-            RENDER_DrawLine = RENDER_Mode13hClearCacheHandler;
+        {
+            if (ScaleToMode13h)
+                RENDER_DrawLine = RENDER_Mode13hScaleRedrawLineHandler;
+            else
+                RENDER_DrawLine = RENDER_Mode13hClearCacheHandler;
+        }
         else
+        {
             RENDER_DrawLine = RENDER_ClearCacheHandler;
+        }
     }
     else
     {
@@ -365,15 +699,25 @@ bool RENDER_StartUpdate(void)
                 return false;
 
             if (ForceMode13h && render.src.bpp == 8)
-                RENDER_DrawLine = RENDER_Mode13hRedrawLineHandler;
+            {
+                if (ScaleToMode13h)
+                    RENDER_DrawLine = RENDER_Mode13hScaleRedrawLineHandler;
+                else
+                    RENDER_DrawLine = RENDER_Mode13hRedrawLineHandler;
+            }
             else
+            {
                 RENDER_DrawLine = render.scale.linePalHandler;
+            }
 
             render.fullFrame = true;
         }
         else
         {
-            RENDER_DrawLine = RENDER_StartLineHandler;
+            if (ForceMode13h && ScaleToMode13h && render.src.bpp == 8)
+                RENDER_DrawLine = RENDER_Mode13hScaleStartLineHandler;
+            else
+                RENDER_DrawLine = RENDER_StartLineHandler;
 
             if (GCC_UNLIKELY(CaptureState & (CAPTURE_IMAGE | CAPTURE_VIDEO)))
                 render.fullFrame = true;
@@ -394,9 +738,14 @@ static void RENDER_Halt( void ) {
 }
 
 extern Bitu PIC_Ticks;
-void RENDER_EndUpdate( bool abort ) {
+void RENDER_EndUpdate( bool abort ) 
+{
 	if (GCC_UNLIKELY(!render.updating))
 		return;
+
+    if (DirectMode13h)
+        RENDER_DirectMode13hFlush();
+
 	RENDER_DrawLine = RENDER_EmptyLineHandler;
 	if (GCC_UNLIKELY(CaptureState & (CAPTURE_IMAGE|CAPTURE_VIDEO))) {
 		Bitu pitch, flags;
@@ -425,6 +774,10 @@ void RENDER_EndUpdate( bool abort ) {
 #endif
 	}
 	render.frameskip.index = (render.frameskip.index + 1) & (RENDER_SKIP_CACHE - 1);
+
+    if (DirectMode13h)
+        DirectMode13hCapture = false;
+
 	render.updating=false;
 }
 
@@ -452,6 +805,14 @@ static Bitu MakeAspectTable(Bitu skip,Bitu height,double scaley,Bitu miny) {
 
 static void RENDER_Reset(void)
 {
+	DirectMode13h = false;
+	DirectBackBuffer = NULL;
+	DirectBackBufferPitch = 0;
+	DirectPendingSource = NULL;
+	DirectPendingDestination = NULL;
+	DirectPendingLines = 0;
+	DirectMode13hCapture = false;
+	
     Bitu width = render.src.width;
     Bitu height = render.src.height;
     bool dblw = render.src.dblw;
@@ -528,21 +889,31 @@ static void RENDER_Reset(void)
 
     Bitu skip = 0;
 
-    if (gfx_flags & GFX_SCALING)
+    if (ForceMode13h && ScaleToMode13h && render.src.bpp == 8)
     {
-        height = MakeAspectTable(skip, render.src.height, yscale, yscale);
+        width = 320;
+        height = 200;
     }
     else
     {
-        if ((gfx_flags & GFX_CAN_RANDOM) && gfx_scaleh > 1)
+        width *= xscale;
+
+        if (gfx_flags & GFX_SCALING)
         {
-            gfx_scaleh *= yscale;
-            height = MakeAspectTable(skip, render.src.height, gfx_scaleh, yscale);
+            height = MakeAspectTable(skip, render.src.height, yscale, yscale);
         }
         else
         {
-            gfx_flags &= ~GFX_CAN_RANDOM;
-            height = MakeAspectTable(skip, render.src.height, yscale, yscale);
+            if ((gfx_flags & GFX_CAN_RANDOM) && gfx_scaleh > 1)
+            {
+                gfx_scaleh *= yscale;
+                height = MakeAspectTable(skip, render.src.height, gfx_scaleh, yscale);
+            }
+            else
+            {
+                gfx_flags &= ~GFX_CAN_RANDOM;
+                height = MakeAspectTable(skip, render.src.height, yscale, yscale);
+            }
         }
     }
 
@@ -567,6 +938,18 @@ static void RENDER_Reset(void)
         render.scale.outMode = scalerMode32;
     else
         E_Exit("Failed to create a rendering output");
+
+	if (render.scale.outMode == scalerMode8 &&
+		render.src.width == 320 &&
+		render.src.height == 200 &&
+		render.src.bpp == 8 &&
+		width == 320 &&
+		height == 200)
+	{
+		DirectMode13h = true;
+
+		LOG_MSG("RENDER: Using optimized direct Mode 13h renderer");
+	}
 
     ScalerLineBlock_t* lineBlock;
 

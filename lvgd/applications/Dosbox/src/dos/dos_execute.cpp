@@ -27,8 +27,16 @@
 #include "callback.h"
 #include "debug.h"
 #include "cpu.h"
+#include "drives.h"
 
 const char * RunningProgram="DOSBOX";
+
+static char ExecutableHostPath[CROSS_LEN] = { 0 };
+
+const char* DOS_GetExecutableHostPath(void)
+{
+    return ExecutableHostPath[0] ? ExecutableHostPath : 0;
+}
 
 #ifdef _MSC_VER
 #pragma pack(1)
@@ -247,29 +255,53 @@ static void SetupCMDLine(Bit16u pspseg,DOS_ParamBlock & block) {
 	psp.SetCommandTail(block.exec.cmdtail);
 }
 
-bool DOS_Execute(char * name,PhysPt block_pt,Bit8u flags) {
-	EXE_Header head;Bitu i;
-	Bit16u fhandle;Bit16u len;Bit32u pos;
-	Bit16u pspseg,envseg,loadseg,memsize,readsize;
-	PhysPt loadaddress;RealPt relocpt;
-	Bitu headersize=0,imagesize=0;
-	DOS_ParamBlock block(block_pt);
+bool DOS_Execute(char * name,PhysPt block_pt,Bit8u flags)
+{
+    EXE_Header head;
+    Bitu i;
+    Bit16u fhandle;
+    Bit16u len;
+    Bit32u pos;
+    Bit16u pspseg,envseg,loadseg,memsize,readsize;
+    PhysPt loadaddress;
+    RealPt relocpt;
+    Bitu headersize=0,imagesize=0;
+    DOS_ParamBlock block(block_pt);
 
-	block.LoadData();
-	//Remove the loadhigh flag for the moment!
-	if(flags&0x80) LOG(LOG_EXEC,LOG_ERROR)("using loadhigh flag!!!!!. dropping it");
-	flags &= 0x7f;
-	if (flags!=LOADNGO && flags!=OVERLAY && flags!=LOAD) {
-		DOS_SetError(DOSERR_FORMAT_INVALID);
-		return false;
-//		E_Exit("DOS:Not supported execute mode %d for file %s",flags,name);
-	}
-	/* Check for EXE or COM File */
-	bool iscom=false;
-	if (!DOS_OpenFile(name,OPEN_READ,&fhandle)) {
-		DOS_SetError(DOSERR_FILE_NOT_FOUND);
-		return false;
-	}
+    char resolvedHostPath[CROSS_LEN] = { 0 };
+    char dosPath[DOS_PATHLENGTH];
+    Bit8u drive = 0xff;
+
+    block.LoadData();
+
+    // Remove the loadhigh flag for the moment!
+    if(flags&0x80) LOG(LOG_EXEC,LOG_ERROR)("using loadhigh flag!!!!!. dropping it");
+    flags &= 0x7f;
+
+    if (flags!=LOADNGO && flags!=OVERLAY && flags!=LOAD)
+    {
+        DOS_SetError(DOSERR_FORMAT_INVALID);
+        return false;
+    }
+
+    // Resolve the executable's host filesystem path.
+    if (DOS_MakeName(name,dosPath,&drive) && drive<DOS_DRIVES && Drives[drive])
+    {
+        localDrive* hostDrive = dynamic_cast<localDrive*>(Drives[drive]);
+
+        if (hostDrive)
+            hostDrive->GetSystemFilename(resolvedHostPath,dosPath);
+    }
+
+    /* Check for EXE or COM File */
+    bool iscom=false;
+
+    if (!DOS_OpenFile(name,OPEN_READ,&fhandle))
+    {
+        DOS_SetError(DOSERR_FILE_NOT_FOUND);
+        return false;
+    }
+
 	len=sizeof(EXE_Header);
 	if (!DOS_ReadFile(fhandle,(Bit8u *)&head,&len)) {
 		DOS_CloseFile(fhandle);
@@ -397,8 +429,16 @@ bool DOS_Execute(char * name,PhysPt block_pt,Bit8u flags) {
 			mem_writew(address,mem_readw(address)+relocate);
 		}
 	}
-	delete[] loadbuf;
-	DOS_CloseFile(fhandle);
+
+    delete[] loadbuf;
+    DOS_CloseFile(fhandle);
+
+    // Update the active executable path only for a successful program launch.
+	if (flags == LOADNGO)
+	{
+		strcpy(ExecutableHostPath, resolvedHostPath);
+		MAPPER_ReloadVgdKeyMap();
+	}
 
 	/* Setup a psp */
 	if (flags!=OVERLAY) {

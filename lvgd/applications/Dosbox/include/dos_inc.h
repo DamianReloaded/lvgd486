@@ -104,6 +104,9 @@ extern Bit8u dos_copybuf[0x10000];
 
 void DOS_SetError(Bit16u code);
 
+const char* DOS_GetExecutableHostPath(void);
+void MAPPER_ReloadVgdKeyMap(void);
+
 /* File Handling Routines */
 
 enum { STDIN=0,STDOUT=1,STDERR=2,STDAUX=3,STDPRN=4};

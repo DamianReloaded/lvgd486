@@ -40,13 +40,17 @@
 #include "debug.h"
 #include "mapper.h"
 #include "keyboard.h"
+#include "mouse.h"
 #include "cpu.h"
 #include "control.h"
+#include "VgdKeyMapper.hpp"
 
 #include "vgd/Display/IDisplay.hpp"
 #include "vgd/Display/DisplayMode13h.hpp"
 #include "vgd/Display/DisplayVesa12.hpp"
 #include "vgd/Input/Keyboard.hpp"
+#include "vgd/Input/Joystick.hpp"
+#include "vgd/Input/Mouse.hpp"
 #include "vgd/Util/UniquePtr.hpp"
 
 #define MAPPERFILE "mapper-" VERSION ".map"
@@ -77,6 +81,16 @@ enum PRIORITY_LEVELS
 
 static vgd::UniquePtr<vgd::IDisplay> Display;
 static vgd::Keyboard Keyboard;
+
+static vgd::Joystick VgdJoystick;
+static bool VgdJoystickInitialized = false;
+static bool VgdJoystickKeyStates[8] = {};
+
+static vgd::Mouse MouseInput;
+static bool MouseInitialized = false;
+static bool MouseButtonState[vgd::Mouse::ButtonCount] = { false };
+
+static VgdKeyMapper VgdMapper(VgdJoystick);
 
 struct VideoBlockType
 {
@@ -368,6 +382,19 @@ void GUI_ShutDown(Section* sec = NULL)
         VideoBlock.keyboard_inited = false;
     }
 
+    if (MouseInitialized)
+    {
+        MouseInput.Shutdown();
+        MouseInitialized = false;
+    }
+    memset(MouseButtonState, 0, sizeof(MouseButtonState));
+    
+    if (VgdJoystickInitialized)
+    {
+        VgdJoystick.Shutdown();
+        VgdJoystickInitialized = false;
+    }
+
     if (Display.IsValid())
     {
         Display->Shutdown();
@@ -395,6 +422,19 @@ static void GUI_StartUp(Section* sec)
 
     if (!Keyboard.Initialize())
         E_Exit("Could not initialize VGD keyboard");
+
+    VgdJoystickInitialized = VgdJoystick.Initialize();
+
+    MouseInitialized = MouseInput.Initialize();
+    if (!MouseInitialized)
+        LOG_MSG("VGD: Unable to initialize mouse");
+
+    if (VgdJoystickInitialized)
+    {
+        VgdJoystick.SetDeadZone(12000);
+    }
+
+    VgdMapper.LoadForExecutable(DOS_GetExecutableHostPath());
 
     VideoBlock.keyboard_inited = true;
     VideoBlock.active = true;
@@ -554,11 +594,54 @@ static KBD_KEYS GetDOSBoxKey(vgd::Keyboard::Key key)
     }
 }
 
+void MAPPER_ReloadVgdKeyMap(void)
+{
+    VgdMapper.LoadForExecutable(DOS_GetExecutableHostPath());
+}
+
+static void ProcessMouseEvents(void)
+{
+    if (!MouseInitialized)
+        return;
+
+    MouseInput.Update();
+
+    int deltaX = MouseInput.GetDeltaX();
+    int deltaY = MouseInput.GetDeltaY();
+
+    if (deltaX || deltaY)
+    {
+        Mouse_CursorMoved(
+            static_cast<float>(deltaX),
+            static_cast<float>(deltaY),
+            0.0f,
+            0.0f,
+            true);
+    }
+
+    for (int button = 0; button < vgd::Mouse::ButtonCount; ++button)
+    {
+        bool pressed = MouseInput.IsDown(
+            static_cast<vgd::Mouse::Button>(button));
+
+        if (pressed == MouseButtonState[button])
+            continue;
+
+        if (pressed)
+            Mouse_ButtonPressed(button);
+        else
+            Mouse_ButtonReleased(button);
+
+        MouseButtonState[button] = pressed;
+    }
+}
+
 void GFX_Events(void)
 {
     static bool consoleActive = true;
 
     Keyboard.Update();
+    ProcessMouseEvents();
 
     bool active = Keyboard.IsConsoleActive();
 
@@ -572,6 +655,8 @@ void GFX_Events(void)
             KEYBOARD_ClrBuffer();
         }
     }
+
+    VgdMapper.Update(active);
 
     if (!active)
         return;
